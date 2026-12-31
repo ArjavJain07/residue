@@ -151,6 +151,53 @@ try {
         Same @(Compare-Snapshot $copy $copy).Count 0
         Same @($s.items | Group-Object { "$($_.area)|$($_.id)" } | Where-Object { $_.Count -gt 1 -and $_.Name -notlike 'path|*' }).Count 0
     }
+    $program = { param($n, $publisher, $dir) New-Entry program $n $n @{ publisher = $publisher; version = '1' } | Add-Member folder $dir -PassThru }
+    $links = {
+        param($items, $installer, $old = @())
+        $after = Snap $items
+        if ($installer) { $after | Add-Member installer ([pscustomobject]$installer) }
+        New-Result (Snap $old) $after
+    }
+    Test 'links: by name, maker and folder' {
+        $r = & $links @(
+            (& $program 'Video Converter 4.1' 'Contoso Ltd' 'C:\Program Files\VC'),
+            (New-Entry task 'a' 'VideoConverter\Sync' @{ command = 'C:\x\a.exe' }), (New-Entry service 'b' 'ContosoUpdater' @{ command = 'C:\x\b.exe' }),
+            (New-Entry firewall 'c' 'odd' @{ command = 'c:\program files\vc\c.exe' }), (New-Entry path 'd' 'C:\Program Files\VC' @{ for = 'you' }))
+        Same $r.program 'Video Converter 4.1'
+        Same (($r.findings | Where-Object { -not $_.link } | ForEach-Object name) -join ', ') ''
+    }
+    Test 'links: background changes are kept apart' {
+        $r = & $links @(
+            (New-Entry task 'a' 'Microsoft\Windows\UpdateOrchestrator\Setup' @{ command = 'component {1}' }), (New-Entry service 'b' 'Video Card Service' @{ command = 'C:\x\v.exe' }),
+            (New-Entry firewall 'c' 'odd' @{ command = 'C:\Program Files\VCOther\c.exe' }), (& $program 'Video Converter' 'Free Software Inc.' 'C:\Program Files\VC')
+        ) @{ file = 'Setup_x64.exe'; product = ''; company = 'Microsoft Corporation'; signer = 'Microsoft Corporation' }
+        Same (($r.findings | Where-Object link | ForEach-Object name) -join ', ') 'Video Converter'
+        Same ((Get-Groups $r | ForEach-Object key) -join ' ') 'info other'
+    }
+    Test 'links: registry folder names and half-matching names do not count' {
+        $r = & $links @(
+            (New-Entry startup 'HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run\Reader' 'Reader' @{ command = $notepad }),
+            (New-Entry service 'VSInstaller' 'Visual Studio Installer' @{ command = $notepad }), (& $program 'Node.js' 'Node.js Foundation' ''), (& $program 'Visual Studio Code' '' ''))
+        Same (($r.findings | Where-Object { -not $_.link } | ForEach-Object name) -join ', ') 'Reader, Visual Studio Installer'
+    }
+    Test 'links: a risky change without a link stays on top' {
+        $r = & $links @((New-Entry defender 'd' 'C:\' @{ kind = 'path' })) @{ file = 'vlc-3.0.21-win64.exe'; product = 'VLC'; company = 'VideoLAN'; signer = '' }
+        $groups = @(Get-Groups $r)
+        Same "$($groups.Count) $($groups[0].key)" '1 high'
+        True ((ConvertTo-Report $r) -match 'none found')
+    }
+    Test 'links: an automatic update is not mistaken for the installed program' {
+        $r = & $links @(& $program 'Browser 131.0 (x64)' 'Fabrikam' '') $null @(& $program 'Browser 130.2 (x64)' 'Fabrikam' '')
+        Same $r.program ''
+    }
+    Test 'links: nothing is separated when the program is unknown' {
+        $r = & $links @(New-Entry startup 's' 's' @{ command = $notepad }) $null
+        Same ((Get-Groups $r | ForEach-Object key) -join ' ') 'notice'
+    }
+    Test 'links: every finding appears in exactly one group' {
+        $r = & $links @((New-Entry startup 's' 's' @{ command = $notepad }), (New-Entry path 'p' 'C:\q' @{ for = 'you' }), (New-Entry cert 'c' 'c' @{ store = 'x' }), (& $program 'Zed' 'Zed' '')) @{ file = 'zed.exe'; product = ''; company = ''; signer = '' }
+        Same (@(Get-Groups $r | ForEach-Object findings).Count) $r.findings.Count
+    }
     Test 'watch: refuses missing and unsuitable files before doing anything' {
         [IO.File]::WriteAllText("$temp\notes.txt", 'x')
         foreach ($c in @('', 'Name the installer'), @("$temp\none.exe", 'There is no file'), @("$temp\notes.txt", 'can start .exe')) {
@@ -168,6 +215,7 @@ try {
         finally { if ($Live) { Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' ResidueWatch -ErrorAction SilentlyContinue } }
         Same ([IO.File]::ReadAllText("$dir\ran.txt").Trim()) '/quiet'
         Same $r.format 'residue-result-1'
+        Same $r.program "it's a setup.cmd"
         Same @(Get-ChildItem "$temp\w" -Filter 'it-s-a-setup-*-before.json').Count 1
         if ($Live) { True (@($r.findings | Where-Object { $_.change -eq 'added' -and $_.name -eq 'ResidueWatch' }).Count) 'change not found' }
     }

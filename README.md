@@ -18,7 +18,9 @@ Residue takes a snapshot and starts the installer. Finish installing, return to 
 
 A report opens in your browser. This one is [made from invented data](docs/example-report.html):
 
-![Example report. Under "Look closely": a hidden scheduled task that runs a PowerShell script from a shared folder, and an antivirus exception for C:\\Users\\Public. Each has an explanation and steps to undo it. Under "Worth knowing": a startup program, a changed service and a firewall opening.](docs/example-report.png)
+![Example report for a free video converter. "Look closely": a hidden scheduled task that runs a PowerShell script, and an antivirus exception. "Worth knowing": a startup program and a firewall opening. "Usually harmless": the program itself. "Changed at the same time": two changes with no clear link to the converter.](docs/example-report.png)
+
+Windows changes things by itself, too. Residue links changes to your installer by name, maker, signature and folder, and lists the others separately. Anything that deserves a close look stays at the top, linked or not.
 
 To see everything, open PowerShell as administrator first. Without it, Residue can't read antivirus exceptions and tells you so. The installer then starts with administrator rights, too.
 
@@ -50,7 +52,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 - **It isn't a safe way to run something you distrust.** The program really runs. Use a virtual machine for that.
 - **It doesn't track ordinary files**, and it won't notice a program file being replaced if its settings stay the same.
 - **Malware with administrator rights can hide** from any tool that runs on the same PC.
-- Windows and other programs change things too, so unrelated changes can show up.
+- **A link is a clue, not proof.** Names can be faked, and an honest program may use a name Residue doesn't recognise.
 
 For a deeper look at one moment in time, use Microsoft's [Autoruns](https://learn.microsoft.com/sysinternals/downloads/autoruns).
 

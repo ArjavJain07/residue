@@ -37,7 +37,7 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.2.0'
+$ResidueVersion = '0.3.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -394,7 +394,9 @@ function Read-Program {
             $key = $sub.key
             $label = Get-Value $key 'DisplayName'
             if (-not $label -or $key.GetValue('SystemComponent') -eq 1) { continue }
-            New-Entry program "$path\$n" $label @{ version = Get-Value $key 'DisplayVersion'; publisher = Get-Value $key 'Publisher' }
+            $entry = New-Entry program "$path\$n" $label @{ version = Get-Value $key 'DisplayVersion'; publisher = Get-Value $key 'Publisher' }
+            # Kept outside "detail", so that older snapshots still compare cleanly.
+            $entry | Add-Member folder (Get-Value $key 'InstallLocation').Trim('"') -PassThru
         }
     }
 }
@@ -549,7 +551,85 @@ function Get-Clues($item) {
     }
 }
 
-function Add-Explanation($change) {
+# ---------------------------------------------------------------- Linking changes to the installer
+# Windows and other programs change things too. A link is a clue about where a change came from.
+# "No link" never lowers a finding's level, because unwanted software can use any name it likes.
+
+# Words too common to connect two things. Microsoft is here because its name is on half of Windows.
+$CommonWords = @('the and for app apps new pro inc ltd llc gmbh corp corporation company limited software soft technologies
+    technology win windows microsoft msi exe com net www setup install installer uninstall update updater updates upgrade service
+    services helper launcher desktop client tool tools free edition version release stable latest user users program programs files
+    file data local roaming appdata common system bin run current machine control set default online offline full bit driver
+    drivers runtime package redistributable' -split '\s+')
+
+function Get-Words([string]$text) {
+    @(($text -creplace '([a-z])([A-Z])', '$1 $2').ToLower() -split '[^\p{L}]+' | Where-Object { $_.Length -ge 3 -and $CommonWords -notcontains $_ } | Select-Object -Unique)
+}
+
+function Get-InstallerInfo([string]$path) {
+    $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+    $signer = Get-Signer $path
+    [pscustomobject]@{
+        file    = [IO.Path]::GetFileName($path)
+        product = ([string]$version.ProductName).Trim()
+        company = ([string]$version.CompanyName).Trim()
+        signer  = $(if ($signer.state -eq 'valid') { $signer.name } else { '' })
+    }
+}
+
+# What is known about the installed program: its names, its maker and its folders.
+function Get-Evidence($changes, $installer) {
+    $names = @(); $folders = @(); $title = ''
+    if ($installer) {
+        $names += [IO.Path]::GetFileNameWithoutExtension($installer.file), $installer.product, $installer.company, $installer.signer
+        $title = $(if ($installer.product) { $installer.product } else { $installer.file })
+    }
+    $programs = @($changes | Where-Object { $_.item.area -eq 'program' })
+    $bare = { param($n) $n -replace '[\d.()]+', '' }
+    $removed = @($programs | Where-Object change -eq 'removed' | ForEach-Object { & $bare $_.item.name })
+    # A new entry that replaces an old one is an update, which often happens by itself.
+    $added = @($programs | Where-Object { $_.change -eq 'added' -and $removed -notcontains (& $bare $_.item.name) })
+    foreach ($p in $added) {
+        $names += $p.item.name, (Get-Fields $p.item.detail)['publisher']
+        $folder = $(if ($p.item.PSObject.Properties['folder']) { $p.item.folder.TrimEnd('\') } else { '' })
+        if ($folder -match '^[A-Z]:\\[^\\]+\\[^\\]+' -and $folder -notmatch '^[A-Z]:\\(Windows(\\|$)|Users\\[^\\]+$|Program Files[^\\]*\\Common Files$)') {
+            $folders += [pscustomobject]@{ path = $folder; name = $p.item.name }
+        }
+    }
+    if (-not $title -and $added.Count) { $title = $(if ($added.Count -eq 1) { $added[0].item.name } else { 'the new programs' }) }
+    $phrases = @(foreach ($n in $names | Where-Object { $_ } | Select-Object -Unique) {
+        $words = @(Get-Words $n)
+        if ($words.Count) { [pscustomobject]@{ text = $n; words = $words; joined = $words -join '' } }
+    })
+    [pscustomobject]@{
+        title = $title; phrases = $phrases; folders = $folders; programs = @($added | ForEach-Object { $_.item.id })
+        signer = $(if ($installer -and @(Get-Words $installer.signer).Count) { $installer.signer } else { '' })
+    }
+}
+
+# Says why a change seems to belong to the installed program, or returns ''.
+function Get-Link($item, [string]$publisher, $evidence) {
+    if ($item.area -eq 'program' -and $evidence.programs -contains $item.id) { return 'This program is new.' }
+    $command = Get-CommandOf $item
+    foreach ($f in $evidence.folders) {
+        foreach ($place in "$(if ($command) { Get-ProgramPath $command })\", "$($item.name)\", $command) {
+            if ($place.IndexOf("$($f.path)\", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return "It uses the folder of $($f.name)." }
+        }
+    }
+    if ($publisher -and $publisher -eq $evidence.signer) { return "Its file and the installer are both signed by $publisher." }
+    # Other ids are registry paths, whose own words (such as WOW6432Node) would match by accident.
+    $short = $(if ('service', 'driver' -contains $item.area) { $item.id } else { '' })
+    $words = @(Get-Words "$($item.name) $short $command")
+    $joined = (Get-Words "$($item.name) $command") -join ''
+    foreach ($p in $evidence.phrases) {
+        # Every word must match, up to three. "Video" alone proves little about "Video Converter".
+        $shared = @($p.words | Where-Object { $words -contains $_ }).Count
+        if ($shared -ge [Math]::Min(3, $p.words.Count) -or ($p.joined.Length -ge 6 -and $joined.Contains($p.joined))) { return "Its name matches `"$($p.text)`"." }
+    }
+    ''
+}
+
+function Add-Explanation($change, $evidence = $null) {
     $item = $change.item
     $about = $Areas[$item.area]
     $clues = @(); $level = 'info'; $publisher = ''
@@ -563,8 +643,9 @@ function Add-Explanation($change) {
             $publisher = Get-Signer $program | Where-Object state -eq 'valid' | ForEach-Object name
         }
     }
+    $link = $(if ($evidence -and $evidence.title) { Get-Link $item $publisher $evidence } else { '' })
     [pscustomobject]@{
-        level = $level; change = $change.change; area = $item.area; label = $about.label; name = $item.name; id = $item.id
+        level = $level; link = $link; change = $change.change; area = $item.area; label = $about.label; name = $item.name; id = $item.id
         publisher = [string]$publisher; detail = $item.detail; fields = $change.fields; clues = $clues
         what = $about.what; why = $about.why; undo = $about.undo; attack = $about.attack
     }
@@ -580,7 +661,10 @@ function Get-UnreadText($entry) {
 
 function New-Result($before, $after) {
     $levels = @($LevelNames.Keys); $areaOrder = @($Areas.Keys)
-    $findings = @(Compare-Snapshot $before $after | ForEach-Object { Add-Explanation $_ } |
+    $changes = @(Compare-Snapshot $before $after)
+    $installer = $(if ($after.PSObject.Properties['installer']) { $after.installer } else { $null })
+    $evidence = Get-Evidence $changes $installer
+    $findings = @($changes | ForEach-Object { Add-Explanation $_ $evidence } |
         Sort-Object { $levels.IndexOf($_.level) }, { $areaOrder.IndexOf($_.area) }, name)
     $warnings = @()
     if ($before.admin -ne $after.admin) {
@@ -590,10 +674,23 @@ function New-Result($before, $after) {
         foreach ($p in $s.unread.PSObject.Properties) { $warnings += Get-UnreadText $p }
         foreach ($p in $s.skipped.PSObject.Properties) { $warnings += "Some entries could not be read: $($Areas[$p.Name].label)." }
     }
-    [pscustomobject]@{ format = 'residue-result-1'; before = $before.taken; after = $after.taken; warnings = @($warnings | Select-Object -Unique); findings = $findings }
+    [pscustomobject]@{ format = 'residue-result-1'; before = $before.taken; after = $after.taken; program = $evidence.title; warnings = @($warnings | Select-Object -Unique); findings = $findings }
 }
 
 # ---------------------------------------------------------------- Showing
+
+# Splits findings into the groups people see. Anything to look at closely stays on top, linked or not.
+function Get-Groups($result) {
+    foreach ($level in $LevelNames.Keys) {
+        $group = @($result.findings | Where-Object { $_.level -eq $level -and ($level -eq 'high' -or -not $result.program -or $_.link) })
+        if ($group.Count) { [pscustomobject]@{ key = $level; title = $LevelNames[$level]; about = ''; findings = $group } }
+    }
+    $rest = @($result.findings | Where-Object { $_.level -ne 'high' -and $result.program -and -not $_.link })
+    if ($rest.Count) {
+        [pscustomobject]@{ key = 'other'; title = 'Changed at the same time'; findings = $rest
+            about = "Nothing here clearly points to $($result.program). Windows, another program or an automatic update may have made these changes. A program can also use a different name, so give the list a quick look." }
+    }
+}
 
 function Get-Lines($f) {
     if ($f.change -eq 'changed') {
@@ -610,16 +707,16 @@ function Write-Clean([string]$text, [string]$color = 'Gray') { Write-Host ($text
 function Write-Result($result) {
     foreach ($w in $result.warnings) { Write-Clean "Note: $w" Yellow }
     if (-not $result.findings.Count) { Write-Clean 'Nothing changed in the places Residue checks.' Green; return }
-    $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray' }
-    foreach ($level in $LevelNames.Keys) {
-        $group = @($result.findings | Where-Object level -eq $level)
-        if (-not $group.Count) { continue }
+    $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray'; other = 'DarkGray' }
+    foreach ($group in Get-Groups $result) {
         Write-Host ''
-        Write-Clean "$($LevelNames[$level].ToUpper()) ($($group.Count))" $colors[$level]
-        foreach ($f in $group) {
+        Write-Clean "$($group.title.ToUpper()) ($($group.findings.Count))" $colors[$group.key]
+        if ($group.about) { Write-Clean "  $($group.about)" DarkGray }
+        foreach ($f in $group.findings) {
             Write-Clean "  $($f.label), $($f.change): $($f.name)" White
             if ($f.publisher) { Write-Clean "      signed by $($f.publisher)" }
-            foreach ($c in $f.clues) { Write-Clean "      ! $c" $colors[$level] }
+            foreach ($c in $f.clues) { Write-Clean "      ! $c" $colors[$group.key] }
+            if ($group.key -eq 'high' -and $result.program -and -not $f.link) { Write-Clean "      no clear link to $($result.program)" }
         }
     }
     Write-Host ''
@@ -630,17 +727,18 @@ function ConvertTo-SafeHtml([string]$text) { [Net.WebUtility]::HtmlEncode(($text
 function ConvertTo-Report($result) {
     $e = { param($t) ConvertTo-SafeHtml $t }
     $list = { param($class, $lines) if (@($lines).Count) { "<ul class=`"$class`">" + (($lines | ForEach-Object { "<li>$(& $e $_)</li>" }) -join '') + '</ul>' } }
-    $sections = foreach ($level in $LevelNames.Keys) {
-        $group = @($result.findings | Where-Object level -eq $level)
-        if (-not $group.Count) { continue }
-        "<section class=`"$level`"><h2>$($LevelNames[$level]) <small>$($group.Count)</small></h2>"
-        foreach ($f in $group) {
-            "<details$(if ($level -eq 'high') { ' open' })><summary><span class=`"kind`">$(& $e $f.label), $($f.change)</span><strong>$(& $e $f.name)</strong>"
+    $sections = foreach ($group in Get-Groups $result) {
+        "<section class=`"$($group.key)`"><h2>$($group.title) <small>$($group.findings.Count)</small></h2>"
+        if ($group.about) { "<p class=`"quiet`">$(& $e $group.about)</p>" }
+        foreach ($f in $group.findings) {
+            "<details$(if ($group.key -eq 'high') { ' open' })><summary><span class=`"kind`">$(& $e $f.label), $($f.change)</span><strong>$(& $e $f.name)</strong>"
             if ($f.publisher) { "<span class=`"by`">Signed by $(& $e $f.publisher)</span>" }
             '</summary><div>'
             & $list 'clues' $f.clues
             if ($f.change -eq 'removed') { '<p>This was there before and is gone now.</p>' } else { "<p>$(& $e "$($f.what) $($f.why)")</p>" }
             "<pre>$(& $e ((Get-Lines $f) -join "`n"))</pre>"
+            if ($f.link) { "<p><b>Link to $(& $e $result.program):</b> $(& $e $f.link)</p>" }
+            elseif ($group.key -eq 'high' -and $result.program) { "<p><b>Link to $(& $e $result.program):</b> none found. That doesn't make it harmless.</p>" }
             if ($f.change -ne 'removed') { "<p><b>If you don't want it:</b> $(& $e $f.undo)</p>" }
             if ($f.attack) { "<p class=`"ref`">When attackers use this place, MITRE ATT&amp;CK calls it <a href=`"https://attack.mitre.org/techniques/$($f.attack.Replace('.', '/'))/`" rel=`"noreferrer`">$($f.attack)</a>.</p>" }
             '</div></details>'
@@ -658,7 +756,7 @@ function ConvertTo-Report($result) {
 @media(prefers-color-scheme:dark){:root{--page:#1a1c18;--panel:#252822;--ink:#ebece5;--quiet:#a9ae9f;--line:#41453b;--high:#ff9a8f;--notice:#f0bd5c;--info:#a3bccb;--link:#8cc4ee}}
 *{box-sizing:border-box}body{margin:0 auto;max-width:56rem;padding:2rem 1.25rem 4rem;background:var(--page);color:var(--ink);font:1rem/1.55 "Segoe UI",system-ui,sans-serif}
 h1{font-size:2rem;margin:0 0 .25rem}h2{font-size:1.35rem;margin:2.25rem 0 .75rem;color:var(--c)}h2 small{font-weight:400}p{margin:0 0 .75rem;max-width:44rem}
-.high{--c:var(--high)}.notice{--c:var(--notice)}.info{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
+.high{--c:var(--high)}.notice{--c:var(--notice)}.info,.other{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
 details{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:.5rem}summary{cursor:pointer;padding:.7rem 1rem;overflow-wrap:anywhere}
 summary strong,summary .by{display:block}summary strong{font-size:1.08rem}details>div{padding:.75rem 1rem;border-top:1px solid var(--line)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--page);padding:.75rem;margin:0 0 .75rem;border-radius:4px;font:.875rem/1.5 Consolas,monospace}
@@ -691,11 +789,13 @@ function Save-Before {
     $snapshot
 }
 
-function Compare-WithNow {
+function Compare-WithNow($installer = $null) {
     $before = Import-Snapshot (Join-Path $Folder "$Name-before.json")
     Write-Step 'Reading and comparing. This takes a few seconds.'
     $afterFile = Join-Path $Folder "$Name-after.json"
-    Save-Text $afterFile (ConvertTo-Json (New-Snapshot) -Depth 6 -Compress)
+    $after = New-Snapshot
+    if ($installer) { $after | Add-Member installer $installer }
+    Save-Text $afterFile (ConvertTo-Json $after -Depth 6 -Compress)
     Publish-Result (New-Result $before (Import-Snapshot $afterFile))
 }
 
@@ -730,6 +830,8 @@ function Invoke-Watch {
         $script:Name = $base.Substring(0, [Math]::Min(24, $base.Length)) + (Get-Date).ToString('-yyyyMMdd-HHmmss')
     }
     $signer = Get-Signer $installer
+    # Read now, because some installers delete themselves.
+    $info = Get-InstallerInfo $installer
     Write-Step "Installer: $installer" White
     if ($signer.state -eq 'valid') { Write-Step "Signed by $($signer.name)" }
     else { Write-Step 'It has no valid signature, so Windows cannot confirm who made it.' Yellow }
@@ -745,7 +847,7 @@ function Invoke-Watch {
         [void](Read-Host 'Finish installing, then come back here and press Enter')
         if (Test-Running $process) { [void](Read-Host 'The installer still seems to be open. Close it and press Enter, or press Enter to compare anyway') }
     }
-    Compare-WithNow
+    Compare-WithNow $info
 }
 
 function Publish-Result($result) {
