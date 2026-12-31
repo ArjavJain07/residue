@@ -265,7 +265,7 @@ function Read-Defender {
     foreach ($kind in 'Path', 'Extension', 'Process', 'IpAddress') {
         foreach ($value in @($p."Exclusion$kind") | Where-Object { $_ }) {
             # Without administrator rights Defender answers "N/A: Must be an administrator".
-            if ($value -like 'N/A*') { throw 'needs administrator rights' }
+            if ($value -like 'N/A*') { throw $NeedsAdmin }
             New-Entry defender "$kind\$value" $value @{ kind = $kind.ToLower() }
         }
     }
@@ -564,6 +564,14 @@ function Add-Explanation($change) {
     }
 }
 
+# Missing administrator rights are normal, so that case must not sound like a fault.
+$NeedsAdmin = 'needs administrator rights'
+function Get-UnreadText($entry) {
+    $label = $Areas[$entry.Name].label
+    if ($entry.Value -eq $NeedsAdmin) { "Skipped: $label. This is normal: Windows shows it only to administrators." }
+    else { "Could not read: $label ($($entry.Value.TrimEnd('.')))." }
+}
+
 function New-Result($before, $after) {
     $levels = @($LevelNames.Keys); $areaOrder = @($Areas.Keys)
     $findings = @(Compare-Snapshot $before $after | ForEach-Object { Add-Explanation $_ } |
@@ -573,7 +581,7 @@ function New-Result($before, $after) {
         $warnings += 'One snapshot was taken as administrator and the other was not. An administrator can see more, so some differences may not be real. Take both the same way.'
     }
     foreach ($s in $before, $after) {
-        foreach ($p in $s.unread.PSObject.Properties) { $warnings += "Not compared: $($Areas[$p.Name].label) ($($p.Value.TrimEnd('.')))." }
+        foreach ($p in $s.unread.PSObject.Properties) { $warnings += Get-UnreadText $p }
         foreach ($p in $s.skipped.PSObject.Properties) { $warnings += "Some entries could not be read: $($Areas[$p.Name].label)." }
     }
     [pscustomobject]@{ format = 'residue-result-1'; before = $before.taken; after = $after.taken; warnings = @($warnings | Select-Object -Unique); findings = $findings }
@@ -672,7 +680,7 @@ function Publish-Result($result) {
 }
 
 function Write-Unread($snapshot) {
-    foreach ($p in $snapshot.unread.PSObject.Properties) { Write-Clean "Could not read: $($Areas[$p.Name].label) ($($p.Value))" Yellow }
+    foreach ($p in $snapshot.unread.PSObject.Properties) { Write-Clean (Get-UnreadText $p) $(if ($p.Value -eq $NeedsAdmin) { 'Gray' } else { 'Yellow' }) }
 }
 
 function Invoke-Residue {

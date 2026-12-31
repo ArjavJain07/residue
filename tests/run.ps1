@@ -35,7 +35,8 @@ try {
         $a = Snap @((New-Entry defender 'Path\C:\x' 'C:\x' @{ kind = 'path' }))
         $r = New-Result $a (Snap @() @{ defender = 'needs administrator rights' })
         Same $r.findings.Count 0
-        True ($r.warnings -match 'Not compared: Antivirus exception')
+        True ($r.warnings -match 'Skipped: Antivirus exception. This is normal')
+        True ((New-Result $a (Snap @() @{ defender = 'service stopped.' })).warnings -match 'Could not read: Antivirus exception \(service stopped\)')
     }
     Test 'compare: unreadable services also hide drivers' {
         Same @(Compare-Snapshot (Snap @((New-Entry driver 'd' 'd' @{ start = 'boot' }))) (Snap @() @{ service = 'no' })).Count 0
