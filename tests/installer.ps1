@@ -36,4 +36,27 @@ $r = & "$PSScriptRoot\..\residue.ps1" compare "$out\t-before.json" "$out\t-after
 $r.findings | ForEach-Object { "$($_.level) | $($_.area) $($_.change) | $($_.name) | link: $($_.link) | $(($_.fields | ForEach-Object { "$($_.field): $($_.before) -> $($_.after)" }) -join '; ')" }
 '=== INDEPENDENT LIST OF CHANGES'
 Compare-Object $before @(Get-Truth) | ForEach-Object { "$(if ($_.SideIndicator -eq '=>') { '+' } else { '-' }) $($_.InputObject)" }
+
+'=== UNINSTALL'
+$names = @($r.findings | Where-Object { $_.area -eq 'program' } | ForEach-Object name)
+$keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+$entries = @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.PSObject.Properties['DisplayName'] -and $names -contains $_.DisplayName })
+foreach ($entry in $entries) {
+    if ($entry.PSChildName -match '^\{.+\}$' -and $entry.UninstallString -match 'msiexec') { Start-Process msiexec "/x $($entry.PSChildName) /qn /norestart" -Wait }
+    else {
+        $line = $entry.UninstallString
+        if ($line -match '^"([^"]+)"\s*(.*)$') { $exe = $Matches[1]; $rest = $Matches[2] } elseif ($line -match '^(.+?\.exe)\s*(.*)$') { $exe = $Matches[1]; $rest = $Matches[2] }
+        Start-Process $exe "$rest $(if ($rest -match '--uninstall') { '--force-uninstall' } else { '/S' })".Trim()
+    }
+    # Many uninstallers hand over to a copy of themselves, so wait for the entry to go away.
+    for ($i = 0; $i -lt 45 -and (Test-Path -LiteralPath $entry.PSPath); $i++) { Start-Sleep 1 }
+    "$($entry.DisplayName): $(if (Test-Path -LiteralPath $entry.PSPath) { 'STILL INSTALLED' } else { 'uninstalled' })"
+}
+Start-Sleep 5
+& "$PSScriptRoot\..\residue.ps1" leftovers -Name t -Folder $out -NoOpen
+'=== LEFTOVERS'
+$l = & "$PSScriptRoot\..\residue.ps1" leftovers -Name t -Folder $out -Json | Out-String | ConvertFrom-Json
+$l.findings | ForEach-Object { "$($_.level) | $($_.area) $($_.status) | $($_.name) | link: $($_.link) | $($_.note)" }
+'=== INDEPENDENT LIST OF WHAT IS LEFT'
+Compare-Object $before @(Get-Truth) | ForEach-Object { "$(if ($_.SideIndicator -eq '=>') { '+' } else { '-' }) $($_.InputObject)" }
 exit 0  # A missing registry key above is not a failure.

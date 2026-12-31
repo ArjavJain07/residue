@@ -5,6 +5,7 @@
     residue watch FILE    Do everything in one go: snapshot, start the installer, compare, open a report.
     residue before        Take a snapshot before you install something.
     residue after         Take another one, compare them and open a report.
+    residue leftovers     After uninstalling a program, show what it left behind.
     residue show          List everything that starts by itself or weakens protection right now.
     residue compare A B   Compare two snapshot files.
 
@@ -27,7 +28,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][ValidateSet('watch', 'before', 'after', 'show', 'compare', 'help')][string]$Command = 'help',
+    [Parameter(Position = 0)][ValidateSet('watch', 'before', 'after', 'leftovers', 'show', 'compare', 'help')][string]$Command = 'help',
     [Parameter(Position = 1)][string]$First,
     [Parameter(Position = 2)][string]$Second,
     [ValidatePattern('^[A-Za-z0-9_-]{1,40}$')][string]$Name = 'default',
@@ -40,7 +41,7 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.5.0'
+$ResidueVersion = '0.6.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -822,7 +823,7 @@ function Add-Explanation($change, $evidence = $null) {
     }
     $link = $(if ($evidence -and $evidence.title) { Get-Link $item $publisher $evidence } else { '' })
     [pscustomobject]@{
-        level = $level; link = $link; change = $change.change; area = $item.area; label = $about.label; name = $item.name; id = $item.id
+        level = $level; link = $link; change = $change.change; status = $change.change; note = ''; area = $item.area; label = $about.label; name = $item.name; id = $item.id
         publisher = [string]$publisher; detail = $item.detail; fields = $change.fields
         uses = @($(if ($item.PSObject.Properties['uses']) { $item.uses })); clues = $clues
         what = $about.what; why = $about.why; undo = $about.undo; attack = $about.attack
@@ -837,6 +838,17 @@ function Get-UnreadText($entry) {
     else { "Could not read: $label ($($entry.Value.TrimEnd('.')))." }
 }
 
+# What could make the comparison incomplete or misleading.
+function Get-Warnings($snapshots) {
+    if (@($snapshots | ForEach-Object { [bool]$_.admin } | Select-Object -Unique).Count -gt 1) {
+        'One snapshot was taken as administrator and the other was not. An administrator can see more, so some differences may not be real. Take both the same way.'
+    }
+    foreach ($s in $snapshots) {
+        foreach ($p in Get-NotRead $s) { Get-UnreadText $p }
+        foreach ($p in $s.skipped.PSObject.Properties) { "Some entries could not be read: $($Areas[$p.Name].label)." }
+    }
+}
+
 function New-Result($before, $after) {
     $levels = @($LevelNames.Keys); $areaOrder = @($Areas.Keys)
     $changes = @(Compare-Snapshot $before $after)
@@ -844,15 +856,83 @@ function New-Result($before, $after) {
     $evidence = Get-Evidence $changes $installer
     $findings = @($changes | ForEach-Object { Add-Explanation $_ $evidence } |
         Sort-Object { $levels.IndexOf($_.level) }, { $areaOrder.IndexOf($_.area) }, name)
+    [pscustomobject]@{ format = 'residue-result-1'; mode = 'changes'; before = $before.taken; after = $after.taken; program = $evidence.title; warnings = @(Get-Warnings @($before, $after) | Select-Object -Unique); findings = $findings }
+}
+
+# ---------------------------------------------------------------- Leftovers
+
+# "Uninstall the program" is no help once that is done, so leftovers need their own advice.
+$LeftoverUndo = @{
+    task     = 'Open Task Scheduler and find the task by its path. Disable it first. If nothing else misses it, delete it.'
+    service  = 'If it is still here after a restart, open Services and set its startup type to Disabled. Deleting a service is for experienced users.'
+    driver   = 'Restart first. Another program may use the same driver, so do not delete it by hand. Its maker may offer a cleanup tool.'
+    explorer = 'Restart first. If it is still here, installing the program again and then uninstalling it often clears it.'
+    file     = 'This file belongs to something that was here before the install. Reinstalling or updating that program restores it.'
+    firewall = 'Open Windows Defender Firewall with Advanced Security, Inbound Rules, and delete the rule.'
+    program  = 'Open Settings, Apps, and uninstall it, unless another program needs it. Shared parts such as runtimes are often kept on purpose.'
+}
+
+# What an install changed that is still so now. "after" is the snapshot from just after the install.
+function New-Leftovers($before, $after, $now) {
+    $during = @(Compare-Snapshot $before $after)
+    $installer = $(if ($after.PSObject.Properties['installer']) { $after.installer } else { $null })
+    $evidence = Get-Evidence $during $installer
+    $first = @{}
+    foreach ($c in $during) { $first["$($c.item.area)|$($c.item.id)"] = $c }
+    # The files may be gone, but the snapshot remembers who signed them.
+    $makers = @{}
+    foreach ($i in $after.items) { if ($i.area -eq 'file') { $makers[$i.id] = $i.detail.maker } }
+    $notReadAfter = @(Get-NotRead $after | ForEach-Object Name)
+    if ($notReadAfter -contains 'service') { $notReadAfter += 'driver' }
+
+    $findings = @(foreach ($c in @(Compare-Snapshot $before $now)) {
+        $was = $first["$($c.item.area)|$($c.item.id)"]
+        if ($was) {
+            # Something the install changed and the uninstaller then removed is not a leftover.
+            if ($was.change -ne $c.change) { continue }
+            if ($c.change -eq 'changed') {
+                $touched = @($was.fields | ForEach-Object field)
+                $c.fields = @($c.fields | Where-Object { $touched -contains $_.field })
+                if (-not $c.fields.Count) { continue }
+            }
+        }
+        elseif ($c.change -ne 'added' -or $notReadAfter -contains $c.item.area) { continue }
+
+        $f = Add-Explanation $c $evidence
+        $command = Get-CommandOf $c.item
+        $path = $(if ($command) { Get-ProgramPath $command } else { '' })
+        if (-not $f.link -and $evidence.title -and $path -and $makers[$path.ToLower()]) { $f.link = Get-Link $c.item $makers[$path.ToLower()] $evidence }
+        # Programs often add more on first use. Without a link, a later change says nothing about this program.
+        if (-not $was -and -not $f.link) { continue }
+        $f.status = $(if (-not $was) { 'appeared after the install' } else { @{ added = 'still there'; changed = 'still changed'; removed = 'not put back' }[$c.change] })
+        if ($c.change -eq 'added' -and $path -match '^[A-Za-z]:\\' -and -not (Test-Path -LiteralPath $path)) {
+            $f.note = 'The file it points to seems to be gone, so this entry probably does nothing now.'
+        }
+        if ($LeftoverUndo.ContainsKey($f.area)) { $f.undo = $LeftoverUndo[$f.area] }
+        $f
+    })
+    $findings += @(foreach ($folder in $evidence.folders) {
+        if (-not (Test-Path -LiteralPath $folder.path -PathType Container)) { continue }
+        $files = @(Get-ChildItem -LiteralPath $folder.path -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1000)
+        [pscustomobject]@{
+            level = 'info'; link = "This is where $($folder.name) was installed."; change = 'added'; status = 'still there'; note = ''; area = 'folder'
+            label = 'Program folder'; name = $folder.path; id = $folder.path; publisher = ''; fields = @(); uses = @(); clues = @(); attack = ''
+            detail = [pscustomobject]@{ files = $(if ($files.Count -eq 1000) { '1000 or more' } else { [string]$files.Count }) }
+            what = 'The program was installed in this folder, and the folder is still here.'
+            why = 'Uninstallers often keep settings, logs or files you saved there.'
+            undo = 'Restart first. Then look inside for anything you want to keep before you delete it.'
+        }
+    })
+    $levels = @($LevelNames.Keys); $areaOrder = @($Areas.Keys)
     $warnings = @()
-    if ($before.admin -ne $after.admin) {
-        $warnings += 'One snapshot was taken as administrator and the other was not. An administrator can see more, so some differences may not be real. Take both the same way.'
+    $here = @($now.items | Where-Object { $_.area -eq 'program' -and $evidence.programs -contains $_.id } | ForEach-Object name)
+    if ($here.Count) { $warnings += "Still installed: $($here -join ', '). Uninstall it first, or this list shows a working program instead of leftovers." }
+    elseif (-not $evidence.programs.Count) { $warnings += 'The install added nothing to the list of installed apps, so Residue cannot tell whether the program is uninstalled.' }
+    $warnings += @(Get-Warnings @($before, $after, $now))
+    [pscustomobject]@{
+        format = 'residue-result-1'; mode = 'leftovers'; before = $before.taken; after = $now.taken; program = $evidence.title; warnings = @($warnings | Select-Object -Unique)
+        findings = @($findings | Sort-Object { $levels.IndexOf($_.level) }, { $areaOrder.IndexOf($_.area) }, name)
     }
-    foreach ($s in $before, $after) {
-        foreach ($p in Get-NotRead $s) { $warnings += Get-UnreadText $p }
-        foreach ($p in $s.skipped.PSObject.Properties) { $warnings += "Some entries could not be read: $($Areas[$p.Name].label)." }
-    }
-    [pscustomobject]@{ format = 'residue-result-1'; before = $before.taken; after = $after.taken; program = $evidence.title; warnings = @($warnings | Select-Object -Unique); findings = $findings }
 }
 
 # ---------------------------------------------------------------- Showing
@@ -885,16 +965,22 @@ function Get-Lines($f) {
 # Names come from other programs, so control characters must not reach the terminal.
 function Write-Clean([string]$text, [string]$color = 'Gray') { Write-Host ($text -replace '\p{C}', '?') -ForegroundColor $color }
 
+function Get-NothingText($result) {
+    if ($result.mode -eq 'leftovers') { 'No leftovers found in the places Residue checks.' } else { 'Nothing changed in the places Residue checks.' }
+}
+
 function Write-Result($result) {
+    if ($result.mode -eq 'leftovers') { Write-Clean "What $(if ($result.program) { $result.program } else { 'the install' }) left behind. If you haven't restarted since uninstalling, do that and check again." White }
     foreach ($w in $result.warnings) { Write-Clean "Note: $w" Yellow }
-    if (-not $result.findings.Count) { Write-Clean 'Nothing changed in the places Residue checks.' Green; return }
+    if (-not $result.findings.Count) { Write-Clean (Get-NothingText $result) Green; return }
     $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray'; other = 'DarkGray' }
     foreach ($group in Get-Groups $result) {
         Write-Host ''
         Write-Clean "$($group.title.ToUpper()) ($($group.findings.Count))" $colors[$group.key]
         if ($group.about) { Write-Clean "  $($group.about)" DarkGray }
         foreach ($f in $group.findings) {
-            Write-Clean "  $($f.label), $($f.change): $($f.name)" White
+            Write-Clean "  $($f.label), $($f.status): $($f.name)" White
+            if ($f.note) { Write-Clean "      $($f.note)" }
             if ($f.publisher) { Write-Clean "      signed by $($f.publisher)" }
             foreach ($c in $f.clues) { Write-Clean "      ! $c" $colors[$group.key] }
             if ($group.key -ne 'other' -and $result.program -and -not $f.link) { Write-Clean "      no clear link to $($result.program)" }
@@ -912,10 +998,11 @@ function ConvertTo-Report($result) {
         "<section class=`"$($group.key)`"><h2>$($group.title) <small>$($group.findings.Count)</small></h2>"
         if ($group.about) { "<p class=`"quiet`">$(& $e $group.about)</p>" }
         foreach ($f in $group.findings) {
-            "<details$(if ($group.key -eq 'high') { ' open' })><summary><span class=`"kind`">$(& $e $f.label), $($f.change)</span><strong>$(& $e $f.name)</strong>"
+            "<details$(if ($group.key -eq 'high') { ' open' })><summary><span class=`"kind`">$(& $e $f.label), $($f.status)</span><strong>$(& $e $f.name)</strong>"
             if ($f.publisher) { "<span class=`"by`">Signed by $(& $e $f.publisher)</span>" }
             '</summary><div>'
             & $list 'clues' $f.clues
+            if ($f.note) { "<p><b>$(& $e $f.note)</b></p>" }
             if ($f.change -eq 'removed') { '<p>This was there before and is gone now.</p>' } else { "<p>$(& $e "$($f.what) $($f.why)")</p>" }
             "<pre>$(& $e ((Get-Lines $f) -join "`n"))</pre>"
             if ($f.link) { "<p><b>Link to $(& $e $result.program):</b> $(& $e $f.link)</p>" }
@@ -926,7 +1013,13 @@ function ConvertTo-Report($result) {
         }
         '</section>'
     }
-    if (-not $result.findings.Count) { $sections = '<p class="none">Nothing changed in the places Residue checks.</p>' }
+    if (-not $result.findings.Count) { $sections = "<p class=`"none`">$(Get-NothingText $result)</p>" }
+    $heading = 'What changed on this PC'
+    $intro = "Residue shows changes. It can't tell whether something is malware, and Windows or other programs may have made some of these changes at the same time. If you don't recognise something, look up its name before you act."
+    if ($result.mode -eq 'leftovers') {
+        $heading = "What $(if ($result.program) { $result.program } else { 'the install' }) left behind"
+        $intro = 'These changes were made during or after the install and are still here. If you have not restarted since uninstalling, do that and check again. Leftovers are common and mostly harmless. Another program may need some of them, so remove only what you understand. Residue does not look for leftover settings or personal files elsewhere.'
+    }
     @"
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -943,9 +1036,9 @@ summary strong,summary .by{display:block}summary strong{font-size:1.08rem}detail
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--page);padding:.75rem;margin:0 0 .75rem;border-radius:4px;font:.875rem/1.5 Consolas,monospace}
 .clues{color:var(--high);font-weight:600;padding-left:1.2rem;margin:0 0 .75rem}.notes{padding:.75rem 1rem .75rem 2rem;border:1px solid var(--notice);border-radius:6px}a{color:var(--link)}.none{font-size:1.3rem;margin-top:2rem}
 </style></head><body>
-<h1>What changed on this PC</h1>
+<h1>$(& $e $heading)</h1>
 <p class="quiet">Between $(& $e $result.before) and $(& $e $result.after)</p>
-<p>Residue shows changes. It can't tell whether something is malware, and Windows or other programs may have made some of these changes at the same time. If you don't recognise something, look up its name before you act.</p>
+<p>$(& $e $intro)</p>
 $(& $list 'notes' $result.warnings)
 $($sections -join "`n")
 <p class="quiet">Residue $ResidueVersion. This file stays on your PC. It can contain your user name and program names, so read it before you share it.</p>
@@ -1031,12 +1124,47 @@ function Invoke-Watch {
         if (Test-Running $process) { [void](Read-Host 'The installer still seems to be open. Close it and press Enter, or press Enter to compare anyway') }
     }
     Compare-WithNow $info
+    Write-Step "If you uninstall it later, see what it leaves behind: .\residue.cmd leftovers -Name $Name"
 }
 
-function Publish-Result($result) {
+# Finds the install to check: by -Name, by part of its name, or the only one there is.
+function Select-Install {
+    if ($NameGiven) { $wanted = @($Name) }
+    else {
+        $wanted = @(Get-ChildItem -LiteralPath $Folder -Filter '*-after.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending |
+            ForEach-Object { $_.Name -replace '-after\.json$', '' } | Where-Object { Test-Path -LiteralPath (Join-Path $Folder "$_-before.json") })
+        if (-not $wanted.Count) { throw 'There is no saved install to check. Residue has to watch a program being installed first: .\residue.cmd watch FILE' }
+        if ($First) {
+            $all = $wanted
+            $wanted = @($all | Where-Object { $_.IndexOf($First, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+            if (-not $wanted.Count) { throw "No saved install has `"$First`" in its name. There are: $($all -join ', ')" }
+            # Installs of the same file differ only in their date. The newest one counts.
+            if (@($wanted | ForEach-Object { $_ -replace '-\d{8}-\d{6}$', '' } | Select-Object -Unique).Count -eq 1) { $wanted = @($wanted[0]) }
+        }
+        if ($wanted.Count -gt 1) { throw "Say which install to check, for example: .\residue.cmd leftovers -Name $($wanted[0])`nThere are: $($wanted -join ', ')" }
+    }
+    foreach ($part in 'before', 'after') {
+        if (-not (Test-Path -LiteralPath (Join-Path $Folder "$($wanted[0])-$part.json"))) { throw "There is no `"$part`" snapshot called '$($wanted[0])'." }
+    }
+    $wanted[0]
+}
+
+function Invoke-Leftovers {
+    $install = Select-Install
+    Write-Step "Checking what is left of: $install"
+    $before = Import-Snapshot (Join-Path $Folder "$install-before.json")
+    $after = Import-Snapshot (Join-Path $Folder "$install-after.json")
+    if (@($before.items | Where-Object { $_.area -eq 'file' -and $_.detail.fingerprint -like 'full:*' }).Count) { $script:Deep = $true }
+    Write-Step 'Reading and comparing. This can take up to a minute.'
+    # Goes through JSON so that all three snapshots have the same form.
+    $now = ConvertTo-Json (New-Snapshot) -Depth 6 -Compress | ConvertFrom-Json
+    Publish-Result (New-Leftovers $before $after $now) "$install-leftovers.html"
+}
+
+function Publish-Result($result, [string]$file = "$Name-report.html") {
     if ($Json) { ConvertTo-Json $result -Depth 8; return }
     Write-Result $result
-    $report = Join-Path $Folder "$Name-report.html"
+    $report = Join-Path $Folder $file
     Save-Text $report (ConvertTo-Report $result)
     Write-Host "Report: $report"
     if (-not $NoOpen) { Invoke-Item -LiteralPath $report }
@@ -1057,6 +1185,8 @@ function Invoke-Residue {
             Write-Host '  Or step by step:'
             Write-Host '  .\residue.cmd before        take a snapshot, then install your program'
             Write-Host '  .\residue.cmd after         compare, and open the report'
+            Write-Host ''
+            Write-Host '  .\residue.cmd leftovers     after uninstalling: show what the program left behind'
             Write-Host '  .\residue.cmd show          list what starts by itself or weakens protection now'
             Write-Host '  .\residue.cmd compare A B   compare two snapshot files'
             Write-Host ''
@@ -1072,6 +1202,7 @@ function Invoke-Residue {
             if (-not (Test-Path -LiteralPath $beforeFile)) { throw "There is no `"before`" snapshot called '$Name'. Run .\residue.cmd before first." }
             Compare-WithNow
         }
+        'leftovers' { Invoke-Leftovers }
         'compare' {
             if (-not $First -or -not $Second) { throw 'Give two snapshot files: .\residue.cmd compare before.json after.json' }
             Publish-Result (New-Result (Import-Snapshot $First) (Import-Snapshot $Second))

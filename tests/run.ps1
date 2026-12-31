@@ -266,6 +266,60 @@ try {
         $r = & $links @(New-Entry driver 'wintun' 'wintun' @{ command = 'C:\x\w.sys' }) @{ file = 'vpn.msi'; product = 'Contoso VPN'; company = ''; signer = '' }
         Same ((Get-Groups $r | ForEach-Object key) -join ' ') 'notice'
     }
+    $app = New-Entry program 'HKLM\app' 'Contoso Player' @{ version = '1'; publisher = 'Contoso' }
+    $service = New-Entry service 'ContosoSvc' 'Contoso Player Service' @{ command = 'C:\Gone\svc.exe'; start = 'automatic' }
+    $other = New-Entry startup 'other' 'Unrelated' @{ command = $notepad }
+    $dns = { param($v) New-Entry dns 'eth' 'Ethernet' @{ servers = $v } }
+    Test 'leftovers: keeps only what the install changed and is still so' {
+        $r = New-Leftovers (Snap @(& $dns '1.1.1.1')) (Snap @($app, $service, $other, (& $dns '6.6.6.6'))) (Snap @($service, (& $dns '6.6.6.6')))
+        Same (($r.findings | ForEach-Object { "$($_.name)=$($_.status)" } | Sort-Object) -join ', ') 'Contoso Player Service=still there, Ethernet=still changed'
+        $s = $r.findings | Where-Object area -eq 'service'
+        True ($s.note -match 'seems to be gone'); True ($s.undo -match 'Disabled'); True $s.link 'no link'
+        Same $r.program 'Contoso Player'; Same @($r.warnings -match 'Still installed').Count 0
+        $html = ConvertTo-Report $r
+        True ($html -match '<h1>What Contoso Player left behind</h1>'); True ($html -match 'Background service, still there')
+    }
+    Test 'leftovers: a clean uninstall leaves nothing, and restored values do not count' {
+        $r = New-Leftovers (Snap @(& $dns '1.1.1.1')) (Snap @($app, $service, (& $dns '6.6.6.6'))) (Snap @(& $dns '1.1.1.1'))
+        Same $r.findings.Count 0; True ((ConvertTo-Report $r) -match 'No leftovers found')
+    }
+    Test 'leftovers: later additions count only with a link' {
+        $later = New-Entry task '\ContosoPlayerUpdate' 'ContosoPlayerUpdate' @{ command = 'C:\Gone\u.exe' }
+        $r = New-Leftovers (Snap @()) (Snap @($app)) (Snap @($later, $other))
+        Same (($r.findings | ForEach-Object { "$($_.name)=$($_.status)" }) -join ', ') 'ContosoPlayerUpdate=appeared after the install'
+    }
+    Test 'leftovers: an updated program that is then removed is not reported as missing' {
+        $newer = New-Entry program 'HKLM\app' 'Contoso Player' @{ version = '2'; publisher = 'Contoso' }
+        Same (New-Leftovers (Snap @($app)) (Snap @($newer)) (Snap @())).findings.Count 0
+    }
+    Test 'leftovers: says so when the program is still installed' {
+        True ((New-Leftovers (Snap @()) (Snap @($app)) (Snap @($app))).warnings[0] -match 'Still installed: Contoso Player')
+    }
+    Test 'leftovers: finds the program folder' {
+        $dir = "$temp\Contoso Player"; [void](New-Item -ItemType Directory $dir); [IO.File]::WriteAllText("$dir\settings.ini", 'x')
+        $located = New-Entry program 'HKLM\app2' 'Contoso Player' @{ version = '1' }; $located | Add-Member folder "$dir\"
+        $f = (New-Leftovers (Snap @()) (Snap @($located)) (Snap @())).findings
+        Same "$($f.Count) $($f[0].area) $($f[0].detail.files)" '1 folder 1'
+        Remove-Item -LiteralPath $dir -Recurse
+        Same (New-Leftovers (Snap @()) (Snap @($located)) (Snap @())).findings.Count 0
+    }
+    Test 'leftovers: picks the right install, and asks when it is unclear' {
+        $dir = "$temp\left"; [void](New-Item -ItemType Directory $dir)
+        $saved = $Folder, $First, $Name, $NameGiven
+        try {
+            $script:Folder = $dir; $script:NameGiven = $false; $script:First = ''
+            $fails = { try { [void](Select-Install); 'no error' } catch { $_.Exception.Message } }
+            True ((& $fails) -match 'no saved install')
+            $at = Get-Date
+            foreach ($n in 'vlc-20270101-100000', 'vlc-20270102-100000', 'steam-20270101-090000') {
+                foreach ($part in 'before', 'after') { [IO.File]::WriteAllText("$dir\$n-$part.json", '{}'); [IO.File]::SetLastWriteTime("$dir\$n-$part.json", $at) }
+                $at = $at.AddMinutes(1)
+            }
+            True ((& $fails) -match 'Say which install'); $script:First = 'VLC'
+            Same (Select-Install) 'vlc-20270102-100000'; $script:First = 'nope'
+            True ((& $fails) -match 'No saved install has "nope"')
+        } finally { $script:Folder, $script:First, $script:Name, $script:NameGiven = $saved }
+    }
     Test 'watch: refuses missing and unsuitable files before doing anything' {
         [IO.File]::WriteAllText("$temp\notes.txt", 'x')
         foreach ($c in @('', 'Name the installer'), @("$temp\none.exe", 'There is no file'), @("$temp\notes.txt", 'can start .exe')) {
@@ -290,7 +344,7 @@ try {
     Test 'start: the documented command works with the default Windows script setting' {
         # Without ".cmd", PowerShell picks residue.ps1, which Windows blocks for most people.
         foreach ($file in 'README.md', 'residue.ps1') {
-            True (-not ([IO.File]::ReadAllText("$PSScriptRoot\..\$file") -match '\.\\residue (watch|before|after|show|compare)')) "$file leaves out .cmd"
+            True (-not ([IO.File]::ReadAllText("$PSScriptRoot\..\$file") -match '\.\\residue (watch|before|after|leftovers|show|compare)')) "$file leaves out .cmd"
         }
         $root = (Resolve-Path "$PSScriptRoot\..").Path.Replace("'", "''")
         $out = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Restricted -Command "Set-Location -LiteralPath '$root'; .\residue.cmd help" | Out-String

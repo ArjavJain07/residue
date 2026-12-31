@@ -28,6 +28,16 @@ To see everything, open PowerShell as administrator first. Without it, Residue c
 
 For an app from the Microsoft Store, or anything else that isn't an installer file, do it in two steps. Run `.\residue.cmd before`, make your change, then run `.\residue.cmd after`.
 
+### After you uninstall it
+
+Uninstallers often leave things behind. If Residue watched the install, it can show you what is still there:
+
+```powershell
+.\residue.cmd leftovers setup
+```
+
+Use part of the installer's file name. Restart first, because some things are removed only then. Residue lists what the install changed that is still so, linked entries that appeared later, and the program's folder if it can tell where that is. It explains how to remove each one but never removes anything itself.
+
 ## What it checks
 
 | Place | Examples |
@@ -44,6 +54,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 ## For experienced users
 
 - `.\residue.cmd after -Json` and `.\residue.cmd compare a.json b.json -Json` print structured results for scripts.
+- `.\residue.cmd leftovers -Name NAME -Json` compares three states: before the install, after it, and now.
 - `.\residue.cmd show` lists the current state without comparing.
 - `.\residue.cmd watch setup.exe "/S" -Json` passes options to the installer and doesn't wait for a key press. It waits only for the installer's own process, not for others it may leave running.
 - `-Deep` fingerprints whole files. The default looks at size, date, and the first and last 64 KB, which is much faster but can miss a careful forgery.
@@ -56,6 +67,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 - **It doesn't decide what is malware.** "Look closely" means unusual, not bad. "Usually harmless" isn't a guarantee.
 - **It isn't a safe way to run something you distrust.** The program really runs. Use a virtual machine for that.
 - **It doesn't track ordinary files.** It checks the files that run by themselves, not everything on the disk. Some newer apps add right-click menu items to Windows 11 through an app package. Those aren't covered yet.
+- **It doesn't find every leftover.** Settings in the registry and personal folders such as AppData aren't tracked.
 - **Malware with administrator rights can hide** from any tool that runs on the same PC.
 - **A link is a clue, not proof.** Names can be faked, and an honest program may use a name Residue doesn't recognise.
 
