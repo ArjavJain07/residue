@@ -1,0 +1,21 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # -Live really adds a startup entry, a task and a hosts line. Runners are thrown away afterwards.
+      - name: Windows PowerShell 5.1
+        shell: powershell
+        run: ./tests/run.ps1 -Live
+      - name: PowerShell 7
+        shell: pwsh
+        run: ./tests/run.ps1

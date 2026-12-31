@@ -1,0 +1,4 @@
+# Snapshots describe a real PC. Never publish them.
+snapshots/
+*-before.json
+*-after.json

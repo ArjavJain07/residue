@@ -1,0 +1,734 @@
+<#
+.SYNOPSIS
+    Shows what a program really changed on your Windows PC, in plain words.
+.DESCRIPTION
+    residue before        Take a snapshot before you install something.
+    residue after         Take another one, compare them and open a report.
+    residue show          List everything that starts by itself or weakens protection right now.
+    residue compare A B   Compare two snapshot files.
+
+    Residue only reads. It never changes, removes or uploads anything.
+.PARAMETER Name
+    Keeps several comparisons apart, for example: residue before -Name vpn
+.PARAMETER Folder
+    Where snapshots and reports are saved. The default is "snapshots" next to this script.
+.PARAMETER Json
+    Print the result as JSON instead of text, and don't open a report.
+.PARAMETER NoOpen
+    Save the report without opening it.
+.PARAMETER Force
+    Replace an existing "before" snapshot.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)][ValidateSet('before', 'after', 'show', 'compare', 'help')][string]$Command = 'help',
+    [Parameter(Position = 1)][string]$First,
+    [Parameter(Position = 2)][string]$Second,
+    [ValidatePattern('^[A-Za-z0-9_-]{1,40}$')][string]$Name = 'default',
+    [string]$Folder,
+    [switch]$Json,
+    [switch]$NoOpen,
+    [switch]$Force
+)
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+$ResidueVersion = '0.1.0'
+if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
+
+# ---------------------------------------------------------------- What each area means
+# level: how much attention something NEW in this area deserves before looking at details.
+
+$Areas = [ordered]@{
+    startup   = @{ level = 'notice'; label = 'Starts when you sign in'; attack = 'T1547.001'
+        what = 'This program runs by itself every time you sign in to Windows.'
+        why  = 'Many normal apps do this. Malware does it too, because it brings the malware back after a restart.'
+        undo = 'Open Task Manager, choose Startup apps, select it and choose Disable.' }
+    task      = @{ level = 'notice'; label = 'Scheduled task'; attack = 'T1053.005'
+        what = 'Windows runs this command by itself at set times or when something happens.'
+        why  = 'Updaters use tasks. So does software that wants to keep running without being noticed.'
+        undo = 'Open Task Scheduler, find the task by its path, right-click it and choose Disable.' }
+    service   = @{ level = 'notice'; label = 'Background service'; attack = 'T1543.003'
+        what = 'A program that Windows runs in the background, often with more power than your own account.'
+        why  = 'A service can run before anyone signs in, and it has no window you would notice.'
+        undo = 'Uninstall the program it belongs to. To pause it, open Services and set its startup type to Disabled.' }
+    driver    = @{ level = 'notice'; label = 'Driver'; attack = 'T1543.003'
+        what = 'Code that runs inside the core of Windows.'
+        why  = 'Drivers have full control of the PC. Hardware, VPNs, antivirus and game anti-cheat install them. Little else should.'
+        undo = 'Uninstall the program or device it belongs to. Do not delete driver files by hand.' }
+    wmi       = @{ level = 'high'; label = 'Hidden event trigger (WMI)'; attack = 'T1546.003'
+        what = 'An instruction stored inside Windows that runs when a chosen event happens.'
+        why  = 'It appears in none of the usual startup lists, so attackers like it. Ordinary apps rarely need one.'
+        undo = 'Find out which program made it before removing it. Autoruns from Microsoft shows it on its WMI tab.' }
+    hijack    = @{ level = 'high'; label = 'Windows start-up setting'; attack = 'T1547.004'
+        what = 'A setting that makes Windows load or start something in place of, or together with, its own parts.'
+        why  = 'Few normal programs touch these settings, and a bad value can stop Windows from starting properly.'
+        undo = 'Search for the exact setting name first. If you did not expect it, ask someone experienced before editing it.' }
+    defender  = @{ level = 'high'; label = 'Antivirus exception'; attack = 'T1562.001'
+        what = 'Microsoft Defender protects this PC less than before: it skips this item, or a protection is off.'
+        why  = 'Anything Defender skips can run unchecked. An installer should not need this.'
+        undo = 'Open Windows Security, Virus & threat protection, Manage settings. Exceptions are under Exclusions.' }
+    cert      = @{ level = 'high'; label = 'Trusted root certificate'; attack = 'T1553.004'
+        what = 'Your PC now trusts everything this certificate signs, which can include websites and programs.'
+        why  = 'Its owner could imitate secure websites to you. Some antivirus, work and developer tools add one. Windows also adds well-known ones by itself.'
+        undo = 'Search for the certificate name. To remove it, open "Manage computer certificates" (or "Manage user certificates"), Trusted Root Certification Authorities.' }
+    hosts     = @{ level = 'high'; label = 'Website redirect (hosts file)'; attack = ''
+        what = 'Your PC now uses this fixed address for the site instead of looking it up.'
+        why  = 'It can block a site or silently send you to a fake one. Developers and ad blockers use it on purpose.'
+        undo = 'Open C:\Windows\System32\drivers\etc\hosts in Notepad as administrator and delete the line.' }
+    proxy     = @{ level = 'high'; label = 'Proxy setting'; attack = 'T1090'
+        what = 'Your web traffic can now go through another program or computer first.'
+        why  = 'Whoever runs the proxy can see which sites you visit, and may change what you receive.'
+        undo = 'Open Settings, Network & internet, Proxy, and turn it off.' }
+    dns       = @{ level = 'high'; label = 'DNS server'; attack = ''
+        what = 'A different server now tells your PC where websites are.'
+        why  = 'It sees the site names you look up, and could send you to the wrong place. VPNs and privacy tools change this on purpose.'
+        undo = 'Open Settings, Network & internet, your connection, and set DNS to Automatic.' }
+    extension = @{ level = 'notice'; label = 'Browser extension'; attack = 'T1176'
+        what = 'An add-on inside your web browser.'
+        why  = 'Depending on its permissions, it may read and change the pages you visit.'
+        undo = 'Open the extensions page of your browser and remove it.' }
+    firewall  = @{ level = 'notice'; label = 'Firewall opening'; attack = 'T1562.004'
+        what = 'Other devices on the network may now connect to this program.'
+        why  = 'Games, file sharing and servers need this. Most other apps do not.'
+        undo = 'Open Windows Defender Firewall with Advanced Security, Inbound Rules, and disable the rule.' }
+    path      = @{ level = 'info'; label = 'Command search folder (PATH)'; attack = 'T1574.007'
+        what = 'Windows now also looks in this folder when a command is typed or a program starts another one.'
+        why  = 'Developer tools add these. It is mainly a risk if other people can write to the folder.'
+        undo = 'Search Start for "environment variables" and edit Path.' }
+    program   = @{ level = 'info'; label = 'Installed program'; attack = ''
+        what = 'It appears in the list of installed apps.'
+        why  = 'This is normal. Check that you recognise every new name, because some installers add extra software.'
+        undo = 'Open Settings, Apps, and uninstall it.' }
+}
+$LevelNames = [ordered]@{ high = 'Look closely'; notice = 'Worth knowing'; info = 'Usually harmless' }
+
+# ---------------------------------------------------------------- Reading Windows
+
+$script:Skipped = @{}
+function Add-Skipped([string]$area) { $script:Skipped[$area] = 1 + [int]$script:Skipped[$area] }
+
+function New-Entry([string]$area, [string]$id, [string]$label, $detail) {
+    [pscustomobject]@{ area = $area; id = $id; name = $label; detail = [pscustomobject]$detail }
+}
+
+# Opens a key in the real (64-bit) registry, read-only. Returns $null if it doesn't exist.
+function Open-Key([string]$path) {
+    $hive, $rest = $path -split '\\', 2
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($(if ($hive -eq 'HKLM') { 'LocalMachine' } else { 'CurrentUser' }), 'Registry64')
+    $base.OpenSubKey($rest)
+}
+function Get-Value($key, [string]$valueName) {
+    $value = $key.GetValue($valueName, $null, 'DoNotExpandEnvironmentNames')
+    if ($null -eq $value) { '' } else { (@($value) -join '; ').Trim() }
+}
+
+# Every subkey that may be read. Protected ones are counted, so one of them can't hide the rest.
+function Get-SubKeys($root, [string]$area) {
+    foreach ($n in $root.GetSubKeyNames()) {
+        try { $key = $root.OpenSubKey($n) } catch { Add-Skipped $area; continue }
+        if ($key) { [pscustomobject]@{ name = $n; key = $key } }
+    }
+}
+
+$RunKeys = foreach ($hive in 'HKLM', 'HKCU') {
+    foreach ($middle in 'Software', 'Software\WOW6432Node') {
+        foreach ($last in 'Run', 'RunOnce') { "$hive\$middle\Microsoft\Windows\CurrentVersion\$last" }
+    }
+}
+function Read-Startup($keys = $RunKeys, $folders = @([Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup'))) {
+    foreach ($path in $keys) {
+        $key = Open-Key $path
+        if (-not $key) { continue }
+        foreach ($n in $key.GetValueNames()) {
+            New-Entry startup "$path\$n" $n @{ command = Get-Value $key $n; where = $path }
+        }
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($dir in $folders | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {
+        foreach ($file in Get-ChildItem -LiteralPath $dir -File -Force | Where-Object Name -ne 'desktop.ini') {
+            $target = "`"$($file.FullName)`""
+            if ($file.Extension -eq '.lnk') {
+                $link = $shell.CreateShortcut($file.FullName)
+                if ($link.TargetPath) { $target = "`"$($link.TargetPath)`" $($link.Arguments)".Trim() }
+            }
+            New-Entry startup $file.FullName $file.BaseName @{ command = $target; where = $dir }
+        }
+    }
+}
+
+function ConvertFrom-TaskXml([string]$path, [string]$xml) {
+    $task = ([xml]$xml).DocumentElement
+    $text = { param($query) @($task.SelectNodes($query) | ForEach-Object InnerText) -join '; ' }
+    $actions = foreach ($a in $task.SelectNodes("*[local-name()='Actions']/*")) {
+        $part = { param($n) $x = $a.SelectSingleNode("*[local-name()='$n']"); if ($x) { $x.InnerText } else { '' } }
+        switch ($a.LocalName) {
+            'Exec' {
+                $exe = (& $part 'Command').Trim('"')
+                if ($exe -match '\s') { $exe = "`"$exe`"" }
+                "$exe $(& $part 'Arguments')".Trim()
+            }
+            'ComHandler' { "component $(& $part 'ClassId')" }
+            default { $a.LocalName }
+        }
+    }
+    New-Entry task $path $path.TrimStart('\') @{
+        command  = @($actions) -join '; '
+        triggers = @($task.SelectNodes("*[local-name()='Triggers']/*") | ForEach-Object { $_.LocalName -replace 'Trigger$', '' } | Sort-Object -Unique) -join ', '
+        account  = & $text "*[local-name()='Principals']/*/*[local-name()='UserId' or local-name()='GroupId']"
+        highest  = (& $text "*[local-name()='Principals']/*/*[local-name()='RunLevel']") -eq 'HighestAvailable'
+        hidden   = (& $text "*[local-name()='Settings']/*[local-name()='Hidden']") -eq 'true'
+        enabled  = (& $text "*[local-name()='Settings']/*[local-name()='Enabled']") -ne 'false'
+    }
+}
+function Read-Task {
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($service.GetFolder('\'))
+    while ($queue.Count) {
+        $dir = $queue.Dequeue()
+        try {
+            foreach ($sub in $dir.GetFolders(0)) { $queue.Enqueue($sub) }
+            foreach ($task in $dir.GetTasks(1)) { ConvertFrom-TaskXml $task.Path $task.Xml }
+        } catch { Add-Skipped task }
+    }
+}
+
+$StartTypes = @{ 0 = 'boot'; 1 = 'system'; 2 = 'automatic'; 3 = 'on demand'; 4 = 'disabled' }
+function Read-Service {
+    $root = Open-Key 'HKLM\SYSTEM\CurrentControlSet\Services'
+    foreach ($n in $root.GetSubKeyNames()) {
+        try {
+            $key = $root.OpenSubKey($n)
+            $type = $key.GetValue('Type')
+            # 0x80 marks per-user copies whose names change at every sign-in.
+            if ($null -eq $type -or ($type -band 0x80)) { continue }
+            $isDriver = [bool]($type -band 0x0B)
+            $label = Get-Value $key 'DisplayName'
+            if (-not $label -or $label.StartsWith('@')) { $label = $n }
+            $detail = @{ command = Get-Value $key 'ImagePath'; start = [string]$StartTypes[[int]$key.GetValue('Start', 3)] }
+            if (-not $isDriver) {
+                $detail.account = Get-Value $key 'ObjectName'
+                $parameters = $key.OpenSubKey('Parameters')
+                if ($parameters) { $detail.library = Get-Value $parameters 'ServiceDll' }
+            }
+            New-Entry $(if ($isDriver) { 'driver' } else { 'service' }) $n $label $detail
+        } catch { Add-Skipped service }
+    }
+}
+
+function Read-Wmi {
+    foreach ($c in Get-CimInstance -Namespace root/subscription -ClassName __EventConsumer) {
+        $kind = $c.CimClass.CimClassName
+        $detail = @{ kind = $kind }
+        foreach ($p in 'CommandLineTemplate', 'ExecutablePath', 'ScriptText', 'ScriptFileName') {
+            $property = $c.CimInstanceProperties[$p]
+            if ($property -and $property.Value) { $detail[$(if ($p -eq 'CommandLineTemplate') { 'command' } else { $p })] = [string]$property.Value }
+        }
+        New-Entry wmi "$kind\$($c.Name)" $c.Name $detail
+    }
+    foreach ($f in Get-CimInstance -Namespace root/subscription -ClassName __EventFilter) {
+        New-Entry wmi "filter\$($f.Name)" "$($f.Name) (event)" @{ query = $f.Query }
+    }
+}
+
+function Read-Hijack {
+    $winlogon = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $windows = 'Microsoft\Windows NT\CurrentVersion\Windows'
+    $control = 'HKLM\SYSTEM\CurrentControlSet\Control'
+    $settings = @(
+        @("HKLM\$winlogon", 'Shell'), @("HKLM\$winlogon", 'Userinit'), @("HKCU\$winlogon", 'Shell'),
+        @("HKLM\SOFTWARE\$windows", 'AppInit_DLLs'), @("HKLM\SOFTWARE\WOW6432Node\$windows", 'AppInit_DLLs'),
+        @("$control\Lsa", 'Security Packages'), @("$control\Lsa", 'Notification Packages'),
+        @("$control\Session Manager", 'BootExecute')
+    )
+    foreach ($s in $settings) {
+        $key = Open-Key $s[0]
+        if (-not $key) { continue }
+        $value = Get-Value $key $s[1]
+        if ($value) { New-Entry hijack "$($s[0])\$($s[1])" $s[1] @{ value = $value; where = $s[0] } }
+    }
+    foreach ($view in 'SOFTWARE', 'SOFTWARE\WOW6432Node') {
+        $path = "HKLM\$view\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+        $root = Open-Key $path
+        if (-not $root) { continue }
+        foreach ($sub in Get-SubKeys $root hijack) {
+            $n = $sub.name
+            $value = Get-Value $sub.key 'Debugger'
+            if ($value) { New-Entry hijack "$path\$n" "$n is replaced by another program" @{ command = $value; where = $path } }
+        }
+    }
+}
+
+function Read-Defender {
+    $p = Get-MpPreference
+    foreach ($kind in 'Path', 'Extension', 'Process', 'IpAddress') {
+        foreach ($value in @($p."Exclusion$kind") | Where-Object { $_ }) {
+            # Without administrator rights Defender answers "N/A: Must be an administrator".
+            if ($value -like 'N/A*') { throw 'needs administrator rights' }
+            New-Entry defender "$kind\$value" $value @{ kind = $kind.ToLower() }
+        }
+    }
+    if ($p.DisableRealtimeMonitoring) { New-Entry defender 'realtime' 'Real-time protection is turned off' @{ kind = 'setting' } }
+}
+
+function Read-Cert {
+    foreach ($place in 'LocalMachine', 'CurrentUser') {
+        foreach ($c in Get-ChildItem "Cert:\$place\Root") {
+            $label = $c.GetNameInfo('SimpleName', $false)
+            if (-not $label) { $label = $c.Subject }
+            New-Entry cert "$place\$($c.Thumbprint)" $label @{ subject = $c.Subject; expires = $c.NotAfter.ToString('yyyy-MM-dd'); store = $place; thumbprint = $c.Thumbprint }
+        }
+    }
+}
+
+function Read-Hosts([string]$file = "$env:SystemRoot\System32\drivers\etc\hosts") {
+    if (-not (Test-Path -LiteralPath $file)) { return }
+    foreach ($line in [IO.File]::ReadAllLines($file)) {
+        $parts = @(($line -replace '#.*', '').Trim() -split '\s+' | Where-Object { $_ })
+        for ($i = 1; $i -lt $parts.Count; $i++) {
+            New-Entry hosts "$($parts[$i].ToLower()) $($parts[0])" $parts[$i].ToLower() @{ address = $parts[0] }
+        }
+    }
+}
+
+function Read-Proxy {
+    $key = Open-Key 'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    if (-not $key) { return }
+    if ($key.GetValue('ProxyEnable') -eq 1) { New-Entry proxy 'server' 'Proxy server' @{ value = Get-Value $key 'ProxyServer' } }
+    $url = Get-Value $key 'AutoConfigURL'
+    if ($url) { New-Entry proxy 'script' 'Proxy setup script' @{ value = $url } }
+}
+
+function Read-Dns {
+    foreach ($family in 'Tcpip', 'Tcpip6') {
+        $root = Open-Key "HKLM\SYSTEM\CurrentControlSet\Services\$family\Parameters\Interfaces"
+        if (-not $root) { continue }
+        foreach ($sub in Get-SubKeys $root dns) {
+            $n = $sub.name
+            $value = Get-Value $sub.key 'NameServer'
+            if ($value) { New-Entry dns "$family\$n" "DNS server $value" @{ servers = $value; connection = $n } }
+        }
+    }
+}
+
+function Read-Extension([string]$local = $env:LOCALAPPDATA, [string]$roaming = $env:APPDATA) {
+    $browsers = @{ Chrome = 'Google\Chrome'; Edge = 'Microsoft\Edge'; Brave = 'BraveSoftware\Brave-Browser' }
+    foreach ($browser in $browsers.Keys) {
+        foreach ($dir in Get-ChildItem -Path "$local\$($browsers[$browser])\User Data\*\Extensions\*" -Directory -ErrorAction SilentlyContinue) {
+            $manifestFile = Get-ChildItem -Path "$($dir.FullName)\*\manifest.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+            if (-not $manifestFile) { continue }
+            $label = $dir.Name; $permissions = ''
+            try {
+                $manifest = [IO.File]::ReadAllText($manifestFile.FullName) | ConvertFrom-Json
+                if ($manifest.name -notlike '__MSG_*') { $label = $manifest.name }
+                $permissions = @(foreach ($p in 'permissions', 'host_permissions') {
+                    if ($manifest.PSObject.Properties[$p]) { $manifest.$p | Where-Object { $_ -is [string] } }
+                }) -join ', '
+            } catch { Add-Skipped extension }
+            $browserProfile = $dir.Parent.Parent.Name
+            New-Entry extension "$browser\$browserProfile\$($dir.Name)" $label @{ browser = $browser; profile = $browserProfile; id = $dir.Name; permissions = $permissions }
+        }
+    }
+    foreach ($file in Get-ChildItem -Path "$roaming\Mozilla\Firefox\Profiles\*\extensions.json" -ErrorAction SilentlyContinue) {
+        try {
+            $data = [IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json
+            foreach ($a in $data.addons | Where-Object { $_.type -eq 'extension' -and $_.location -eq 'app-profile' }) {
+                New-Entry extension "Firefox\$($file.Directory.Name)\$($a.id)" $a.defaultLocale.name @{ browser = 'Firefox'; profile = $file.Directory.Name; id = $a.id }
+            }
+        } catch { Add-Skipped extension }
+    }
+    foreach ($hive in 'HKLM', 'HKCU') {
+        foreach ($policy in 'Google\Chrome', 'Microsoft\Edge', 'BraveSoftware\Brave') {
+            $key = Open-Key "$hive\SOFTWARE\Policies\$policy\ExtensionInstallForcelist"
+            if (-not $key) { continue }
+            foreach ($n in $key.GetValueNames()) {
+                $value = Get-Value $key $n
+                New-Entry extension "forced\$hive\$policy\$value" ($value -split ';')[0] @{ browser = $policy; forced = $true; source = $value }
+            }
+        }
+    }
+}
+
+function ConvertFrom-FirewallRule([string]$id, [string]$text) {
+    $f = @{}
+    foreach ($part in $text -split '\|') {
+        if ($part -match '^(\w+)=(.*)$' -and -not $f.ContainsKey($Matches[1])) { $f[$Matches[1]] = $Matches[2] }
+    }
+    if ($f['Action'] -ne 'Allow' -or $f['Active'] -ne 'TRUE' -or $f['Dir'] -ne 'In') { return }
+    $label = if ($f['Name'] -and -not $f['Name'].StartsWith('@')) { $f['Name'] } else { $id }
+    New-Entry firewall $id $label @{
+        command = [string]$f['App']
+        ports   = $(if ($f['LPort']) { $f['LPort'] } else { 'any' })
+        from    = $(if ($f['RA4']) { $f['RA4'] } else { 'anywhere' })
+    }
+}
+function Read-Firewall {
+    $key = Open-Key 'HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules'
+    foreach ($n in $key.GetValueNames()) { ConvertFrom-FirewallRule $n (Get-Value $key $n) }
+}
+
+function Read-Path {
+    foreach ($place in @('HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'everyone'), @('HKCU\Environment', 'you')) {
+        $key = Open-Key $place[0]
+        if (-not $key) { continue }
+        foreach ($entry in (Get-Value $key 'Path') -split ';' | Where-Object { $_.Trim() }) {
+            New-Entry path "$($place[1])\$($entry.ToLower())" $entry @{ for = $place[1] }
+        }
+    }
+}
+
+function Read-Program {
+    foreach ($start in 'HKLM\SOFTWARE', 'HKLM\SOFTWARE\WOW6432Node', 'HKCU\SOFTWARE') {
+        $path = "$start\Microsoft\Windows\CurrentVersion\Uninstall"
+        $root = Open-Key $path
+        if (-not $root) { continue }
+        foreach ($sub in Get-SubKeys $root program) {
+            $n = $sub.name
+            $key = $sub.key
+            $label = Get-Value $key 'DisplayName'
+            if (-not $label -or $key.GetValue('SystemComponent') -eq 1) { continue }
+            New-Entry program "$path\$n" $label @{ version = Get-Value $key 'DisplayVersion'; publisher = Get-Value $key 'Publisher' }
+        }
+    }
+}
+
+$Readers = [ordered]@{
+    startup = 'Read-Startup'; task = 'Read-Task'; service = 'Read-Service'; wmi = 'Read-Wmi'; hijack = 'Read-Hijack'
+    defender = 'Read-Defender'; cert = 'Read-Cert'; hosts = 'Read-Hosts'; proxy = 'Read-Proxy'; dns = 'Read-Dns'
+    extension = 'Read-Extension'; firewall = 'Read-Firewall'; path = 'Read-Path'; program = 'Read-Program'
+}
+
+function New-Snapshot {
+    $items = New-Object System.Collections.ArrayList
+    $unread = [ordered]@{}
+    $script:Skipped = @{}
+    foreach ($area in $Readers.Keys) {
+        # An area counts only if all of it could be read, so a failure never looks like a removal.
+        try { $found = @(& $Readers[$area]); $items.AddRange($found) } catch { $unread[$area] = $_.Exception.GetBaseException().Message }
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    [pscustomobject]@{
+        format  = 'residue-snapshot-1'
+        taken   = (Get-Date).ToString("yyyy-MM-dd' at 'HH:mm:ss")
+        admin   = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        unread  = [pscustomobject]$unread
+        skipped = [pscustomobject]$script:Skipped
+        items   = $items.ToArray()
+    }
+}
+
+function Save-Text([string]$path, [string]$text) {
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false))
+}
+function Import-Snapshot([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "There is no snapshot at $path" }
+    try { $snapshot = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $path).ProviderPath) | ConvertFrom-Json } catch { $snapshot = $null }
+    if (-not $snapshot -or -not $snapshot.PSObject.Properties['format'] -or $snapshot.format -ne 'residue-snapshot-1') {
+        throw "$path is not a Residue snapshot"
+    }
+    $snapshot
+}
+
+# ---------------------------------------------------------------- Comparing
+
+function Get-Fields($detail) {
+    $h = [ordered]@{}
+    foreach ($p in @($detail.PSObject.Properties) | Sort-Object Name) { $h[$p.Name] = [string]$p.Value }
+    $h
+}
+
+function Compare-Snapshot($before, $after) {
+    $unread = @(foreach ($s in $before, $after) { foreach ($p in $s.unread.PSObject.Properties) { $p.Name } })
+    # The driver list comes from the same place as the service list.
+    if ($unread -contains 'service') { $unread += 'driver' }
+    $index = {
+        param($snapshot)
+        $h = @{}
+        foreach ($i in $snapshot.items) { if ($unread -notcontains $i.area) { $h["$($i.area)|$($i.id)"] = $i } }
+        $h
+    }
+    $old = & $index $before
+    $new = & $index $after
+    foreach ($k in @(@($old.Keys) + @($new.Keys) | Sort-Object -Unique)) {
+        $a = $old[$k]; $b = $new[$k]
+        if (-not $a) { [pscustomobject]@{ change = 'added'; item = $b; fields = @() } }
+        elseif (-not $b) { [pscustomobject]@{ change = 'removed'; item = $a; fields = @() } }
+        else {
+            $x = Get-Fields $a.detail; $y = Get-Fields $b.detail
+            $fields = @(foreach ($f in @(@($x.Keys) + @($y.Keys) | Sort-Object -Unique)) {
+                if ([string]$x[$f] -cne [string]$y[$f]) { [pscustomobject]@{ field = $f; before = [string]$x[$f]; after = [string]$y[$f] } }
+            })
+            if ($fields.Count) { [pscustomobject]@{ change = 'changed'; item = $b; fields = $fields } }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- Explaining
+
+# Finds the program file in a command line such as: "C:\a b\c.exe" /x  or  \SystemRoot\System32\d.sys
+function Get-ProgramPath([string]$command) {
+    $c = [Environment]::ExpandEnvironmentVariables($command).Trim() -replace '^\\\?\?\\', ''
+    $c = $c -replace '^\\?SystemRoot\\', "$env:SystemRoot\" -replace '^system32\\', "$env:SystemRoot\System32\"
+    if ($c -match '^"([^"]+)"') { $c = $Matches[1] }
+    elseif ($c -match '^(.+?\.(exe|sys|dll|bat|cmd|ps1|vbs|js|com|scr|lnk))(\s|,|;|$)') { $c = $Matches[1] }
+    else { $c = ($c -split '\s')[0] }
+    if ($c -and $c -notmatch '[\\/]') {
+        $found = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) { $c = $found.Source }
+    }
+    $c
+}
+
+# What runs for this entry: a service may keep its real code in a library.
+function Get-CommandOf($item) {
+    $d = Get-Fields $item.detail
+    $command = [string]$(if ($d['library']) { $d['library'] } else { $d['command'] })
+    if ($command -like 'component *') { '' } else { $command }
+}
+
+$script:Signers = @{}
+function Get-Signer([string]$path) {
+    if (-not $script:Signers.ContainsKey($path)) {
+        $state = 'unknown'; $signer = ''
+        if ($path -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+            try {
+                $s = Get-AuthenticodeSignature -LiteralPath $path
+                switch ([string]$s.Status) {
+                    'Valid' { $state = 'valid'; $signer = $s.SignerCertificate.GetNameInfo('SimpleName', $false) }
+                    'NotSigned' { $state = 'none' }
+                    'UnknownError' { $state = 'none' }
+                    default { $state = 'bad'; $signer = $_ }
+                }
+            } catch { $state = 'unknown' }
+        }
+        $script:Signers[$path] = [pscustomobject]@{ state = $state; name = $signer }
+    }
+    $script:Signers[$path]
+}
+
+# Windows programs whose job is to run something else.
+$Runners = '^(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|bitsadmin|certutil)(\.exe)?$'
+$RunsCode = 'startup', 'task', 'service', 'driver', 'wmi', 'hijack'
+
+# Reasons to look closer. These are clues, not proof.
+function Get-Clues($item) {
+    $d = Get-Fields $item.detail
+    $command = Get-CommandOf $item
+    if ($RunsCode -contains $item.area -and $command) {
+        $program = Get-ProgramPath $command
+        $file = ($program -split '[\\/]')[-1]
+        if ("$program $command" -match '\\(Temp|Tmp|Downloads)\\|[A-Z]:\\Users\\Public\\|[A-Z]:\\(PerfLogs|\$Recycle\.Bin)\\') {
+            'It runs from a temporary or shared folder, where installed programs do not normally live.'
+        }
+        if ($file -match $Runners) {
+            "It uses $file, a Windows tool that can run other code. What matters is the rest of the command."
+        }
+        if ($command -match '\s[-/]e[a-z]*\s+[A-Za-z0-9+/=]{20,}') { 'Part of the command is encoded, which hides what it does.' }
+        if ($command -match 'https?://') { 'The command contains a web address, so it may download something.' }
+        if ($file -match '^(svchost|lsass|csrss|services|winlogon|explorer|smss|wininit)\.exe$' -and $program -match '^[A-Z]:\\' -and
+            $program -notmatch ('^' + [regex]::Escape($env:SystemRoot) + '\\(System32\\|SysWOW64\\)?[^\\]+$')) {
+            "It has the name of a Windows program ($file) but is not in the Windows folder."
+        }
+        $signer = Get-Signer $program
+        if ($signer.state -eq 'none') { 'The file is not signed, so Windows cannot confirm who made it.' }
+        if ($signer.state -eq 'bad') { "The file's signature is not valid ($($signer.name))." }
+    }
+    if ($item.area -eq 'task' -and $d['hidden'] -eq 'True') { 'The task is marked as hidden, so Task Scheduler does not show it by default.' }
+    if ($d['forced'] -eq 'True') { 'It is installed by a policy, so the browser will not let you remove it. This is normal only on a work or school PC.' }
+    if ($item.area -eq 'hosts' -and $item.name -match '(^|\.)(microsoft|windowsupdate|google|paypal|virustotal|malwarebytes|avast|kaspersky|bitdefender|eset|norton|mcafee)\.') {
+        'It affects a security, update, payment or sign-in site.'
+    }
+}
+
+function Add-Explanation($change) {
+    $item = $change.item
+    $about = $Areas[$item.area]
+    $clues = @(); $level = 'info'; $publisher = ''
+    if ($change.change -ne 'removed') {
+        $clues = @(Get-Clues $item)
+        $level = $(if ($clues.Count) { 'high' } else { $about.level })
+        $command = Get-CommandOf $item
+        $program = $(if ($command) { Get-ProgramPath $command } else { '' })
+        # Microsoft's signature on PowerShell says nothing about the script it is told to run.
+        if ($program -and ($program -split '[\\/]')[-1] -notmatch $Runners) {
+            $publisher = Get-Signer $program | Where-Object state -eq 'valid' | ForEach-Object name
+        }
+    }
+    [pscustomobject]@{
+        level = $level; change = $change.change; area = $item.area; label = $about.label; name = $item.name; id = $item.id
+        publisher = [string]$publisher; detail = $item.detail; fields = $change.fields; clues = $clues
+        what = $about.what; why = $about.why; undo = $about.undo; attack = $about.attack
+    }
+}
+
+function New-Result($before, $after) {
+    $levels = @($LevelNames.Keys); $areaOrder = @($Areas.Keys)
+    $findings = @(Compare-Snapshot $before $after | ForEach-Object { Add-Explanation $_ } |
+        Sort-Object { $levels.IndexOf($_.level) }, { $areaOrder.IndexOf($_.area) }, name)
+    $warnings = @()
+    if ($before.admin -ne $after.admin) {
+        $warnings += 'One snapshot was taken as administrator and the other was not. An administrator can see more, so some differences may not be real. Take both the same way.'
+    }
+    foreach ($s in $before, $after) {
+        foreach ($p in $s.unread.PSObject.Properties) { $warnings += "Not compared: $($Areas[$p.Name].label) ($($p.Value.TrimEnd('.')))." }
+        foreach ($p in $s.skipped.PSObject.Properties) { $warnings += "Some entries could not be read: $($Areas[$p.Name].label)." }
+    }
+    [pscustomobject]@{ format = 'residue-result-1'; before = $before.taken; after = $after.taken; warnings = @($warnings | Select-Object -Unique); findings = $findings }
+}
+
+# ---------------------------------------------------------------- Showing
+
+function Get-Lines($f) {
+    if ($f.change -eq 'changed') {
+        foreach ($x in $f.fields) { "$($x.field): $(if ($x.before) { $x.before } else { '(nothing)' }) -> $(if ($x.after) { $x.after } else { '(nothing)' })" }
+    } else {
+        $d = Get-Fields $f.detail
+        foreach ($k in $d.Keys) { if ($d[$k] -and $d[$k] -ne 'False') { "${k}: $($d[$k])" } }
+    }
+}
+
+# Names come from other programs, so control characters must not reach the terminal.
+function Write-Clean([string]$text, [string]$color = 'Gray') { Write-Host ($text -replace '\p{C}', '?') -ForegroundColor $color }
+
+function Write-Result($result) {
+    foreach ($w in $result.warnings) { Write-Clean "Note: $w" Yellow }
+    if (-not $result.findings.Count) { Write-Clean 'Nothing changed in the places Residue checks.' Green; return }
+    $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray' }
+    foreach ($level in $LevelNames.Keys) {
+        $group = @($result.findings | Where-Object level -eq $level)
+        if (-not $group.Count) { continue }
+        Write-Host ''
+        Write-Clean "$($LevelNames[$level].ToUpper()) ($($group.Count))" $colors[$level]
+        foreach ($f in $group) {
+            Write-Clean "  $($f.label), $($f.change): $($f.name)" White
+            if ($f.publisher) { Write-Clean "      signed by $($f.publisher)" }
+            foreach ($c in $f.clues) { Write-Clean "      ! $c" $colors[$level] }
+        }
+    }
+    Write-Host ''
+}
+
+function ConvertTo-SafeHtml([string]$text) { [Net.WebUtility]::HtmlEncode(($text -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', '?')) }
+
+function ConvertTo-Report($result) {
+    $e = { param($t) ConvertTo-SafeHtml $t }
+    $list = { param($class, $lines) if (@($lines).Count) { "<ul class=`"$class`">" + (($lines | ForEach-Object { "<li>$(& $e $_)</li>" }) -join '') + '</ul>' } }
+    $sections = foreach ($level in $LevelNames.Keys) {
+        $group = @($result.findings | Where-Object level -eq $level)
+        if (-not $group.Count) { continue }
+        "<section class=`"$level`"><h2>$($LevelNames[$level]) <small>$($group.Count)</small></h2>"
+        foreach ($f in $group) {
+            "<details$(if ($level -eq 'high') { ' open' })><summary><span class=`"kind`">$(& $e $f.label), $($f.change)</span><strong>$(& $e $f.name)</strong>"
+            if ($f.publisher) { "<span class=`"by`">Signed by $(& $e $f.publisher)</span>" }
+            '</summary><div>'
+            & $list 'clues' $f.clues
+            if ($f.change -eq 'removed') { '<p>This was there before and is gone now.</p>' } else { "<p>$(& $e "$($f.what) $($f.why)")</p>" }
+            "<pre>$(& $e ((Get-Lines $f) -join "`n"))</pre>"
+            if ($f.change -ne 'removed') { "<p><b>If you don't want it:</b> $(& $e $f.undo)</p>" }
+            if ($f.attack) { "<p class=`"ref`">When attackers use this place, MITRE ATT&amp;CK calls it <a href=`"https://attack.mitre.org/techniques/$($f.attack.Replace('.', '/'))/`" rel=`"noreferrer`">$($f.attack)</a>.</p>" }
+            '</div></details>'
+        }
+        '</section>'
+    }
+    if (-not $result.findings.Count) { $sections = '<p class="none">Nothing changed in the places Residue checks.</p>' }
+    @"
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Residue report</title>
+<style>
+:root{color-scheme:light dark;--page:#f6f6f2;--panel:#fff;--ink:#22241f;--quiet:#5f6459;--line:#d6d8cf;--high:#b3261e;--notice:#8a5a00;--info:#4d6470;--link:#1f5f8b}
+@media(prefers-color-scheme:dark){:root{--page:#1a1c18;--panel:#252822;--ink:#ebece5;--quiet:#a9ae9f;--line:#41453b;--high:#ff9a8f;--notice:#f0bd5c;--info:#a3bccb;--link:#8cc4ee}}
+*{box-sizing:border-box}body{margin:0 auto;max-width:56rem;padding:2rem 1.25rem 4rem;background:var(--page);color:var(--ink);font:1rem/1.55 "Segoe UI",system-ui,sans-serif}
+h1{font-size:2rem;margin:0 0 .25rem}h2{font-size:1.35rem;margin:2.25rem 0 .75rem;color:var(--c)}h2 small{font-weight:400}p{margin:0 0 .75rem;max-width:44rem}
+.high{--c:var(--high)}.notice{--c:var(--notice)}.info{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
+details{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:.5rem}summary{cursor:pointer;padding:.7rem 1rem;overflow-wrap:anywhere}
+summary strong,summary .by{display:block}summary strong{font-size:1.08rem}details>div{padding:.75rem 1rem;border-top:1px solid var(--line)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--page);padding:.75rem;margin:0 0 .75rem;border-radius:4px;font:.875rem/1.5 Consolas,monospace}
+.clues{color:var(--high);font-weight:600;padding-left:1.2rem;margin:0 0 .75rem}.notes{padding:.75rem 1rem .75rem 2rem;border:1px solid var(--notice);border-radius:6px}a{color:var(--link)}.none{font-size:1.3rem;margin-top:2rem}
+</style></head><body>
+<h1>What changed on this PC</h1>
+<p class="quiet">Between $(& $e $result.before) and $(& $e $result.after)</p>
+<p>Residue shows changes. It can't tell whether something is malware, and Windows or other programs may have made some of these changes at the same time. If you don't recognise something, look up its name before you act.</p>
+$(& $list 'notes' $result.warnings)
+$($sections -join "`n")
+<p class="quiet">Residue $ResidueVersion. This file stays on your PC. It can contain your user name and program names, so read it before you share it.</p>
+</body></html>
+"@
+}
+
+# ---------------------------------------------------------------- Commands
+
+function Publish-Result($result) {
+    if ($Json) { ConvertTo-Json $result -Depth 8; return }
+    Write-Result $result
+    $report = Join-Path $Folder "$Name-report.html"
+    Save-Text $report (ConvertTo-Report $result)
+    Write-Host "Report: $report"
+    if (-not $NoOpen) { Invoke-Item -LiteralPath $report }
+}
+
+function Write-Unread($snapshot) {
+    foreach ($p in $snapshot.unread.PSObject.Properties) { Write-Clean "Could not read: $($Areas[$p.Name].label) ($($p.Value))" Yellow }
+}
+
+function Invoke-Residue {
+    $beforeFile = Join-Path $Folder "$Name-before.json"
+    switch ($Command) {
+        'help' {
+            Write-Host 'Residue shows what a program really changed on your PC. It only reads.'
+            Write-Host ''
+            Write-Host '  .\residue before        take a snapshot, then install your program'
+            Write-Host '  .\residue after         compare, and open the report'
+            Write-Host '  .\residue show          list what starts by itself or weakens protection now'
+            Write-Host '  .\residue compare A B   compare two snapshot files'
+            Write-Host ''
+            Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -Force'
+        }
+        'before' {
+            if ((Test-Path -LiteralPath $beforeFile) -and -not $Force) {
+                throw "A `"before`" snapshot called '$Name' already exists. Use -Force to replace it, or -Name to start another."
+            }
+            Write-Host 'Reading. This takes a few seconds.'
+            $snapshot = New-Snapshot
+            Save-Text $beforeFile (ConvertTo-Json $snapshot -Depth 6 -Compress)
+            Write-Unread $snapshot
+            Write-Host "Saved $($snapshot.items.Count) items." -ForegroundColor Green
+            Write-Host "Now install your program, then run: .\residue after$(if ($Name -ne 'default') { " -Name $Name" })"
+            if (-not $snapshot.admin) { Write-Host 'Tip: to see everything, run both steps as administrator.' }
+        }
+        'after' {
+            if (-not (Test-Path -LiteralPath $beforeFile)) { throw "There is no `"before`" snapshot called '$Name'. Run .\residue before first." }
+            $before = Import-Snapshot $beforeFile
+            if (-not $Json) { Write-Host 'Reading and comparing. This takes a few seconds.' }
+            $afterFile = Join-Path $Folder "$Name-after.json"
+            Save-Text $afterFile (ConvertTo-Json (New-Snapshot) -Depth 6 -Compress)
+            Publish-Result (New-Result $before (Import-Snapshot $afterFile))
+        }
+        'compare' {
+            if (-not $First -or -not $Second) { throw 'Give two snapshot files: .\residue compare before.json after.json' }
+            Publish-Result (New-Result (Import-Snapshot $First) (Import-Snapshot $Second))
+        }
+        'show' {
+            $snapshot = New-Snapshot
+            if ($Json) { ConvertTo-Json $snapshot -Depth 6; return }
+            foreach ($area in $Areas.Keys) {
+                $group = @($snapshot.items | Where-Object area -eq $area | Sort-Object name)
+                if (-not $group.Count) { continue }
+                Write-Host ''
+                Write-Clean "$($Areas[$area].label) ($($group.Count))" Cyan
+                Write-Clean "  $($Areas[$area].what)" DarkGray
+                foreach ($i in $group) { Write-Clean "  $($i.name)" White }
+            }
+            Write-Unread $snapshot
+        }
+    }
+}
+
+# Dot-sourcing (". .\residue.ps1") loads the functions without running a command. The tests use this.
+if ($MyInvocation.InvocationName -ne '.') {
+    try { Invoke-Residue } catch { Write-Host $_.Exception.Message -ForegroundColor Red; exit 1 }
+}
