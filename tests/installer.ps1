@@ -1,12 +1,23 @@
 # Installs a real program with Residue watching, then compares with an independent list of changes.
 # Only for throwaway machines: it really installs the program.
-param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$File, [string]$Options = '')
+param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$File, [string]$Options = '', [string]$OlderUrl = '')
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 $dir = Join-Path $env:RUNNER_TEMP 'dl'; [void](New-Item -ItemType Directory $dir -Force)
 $path = Join-Path $dir $File
 Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $path
 "downloaded $((Get-Item $path).Length) bytes, signature $((Get-AuthenticodeSignature $path).Status)"
+if ($OlderUrl) {
+    # Install an older version first, so that Residue watches a real update.
+    $older = Join-Path $dir "older$([IO.Path]::GetExtension($File))"
+    Invoke-WebRequest -UseBasicParsing -Uri $OlderUrl -OutFile $older
+    if ($older -like '*.msi') { Start-Process msiexec "/i `"$older`" $Options" -Wait } else { Start-Process $older $Options -Wait }
+}
 function Get-Truth {
+    foreach ($class in '*', 'Directory', 'Folder', 'Drive', 'Directory\Background', 'AllFilesystemObjects') {
+        foreach ($part in 'shellex\ContextMenuHandlers', 'shellex\DragDropHandlers', 'shellex\PropertySheetHandlers', 'shell') {
+            reg query "HKLM\Software\Classes\$class\$part" 2>$null | Where-Object { $_ -match "\\$([regex]::Escape($part))\\" } | ForEach-Object { "explorer $_" }
+        }
+    }
     Get-CimInstance Win32_Service | ForEach-Object { "service $($_.Name)" }
     Get-CimInstance Win32_SystemDriver | ForEach-Object { "driver $($_.Name)" }
     Get-ScheduledTask | ForEach-Object { "task $($_.TaskPath)$($_.TaskName)" }

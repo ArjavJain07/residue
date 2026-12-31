@@ -35,6 +35,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 | Windows start-up settings | Winlogon, AppInit, debugger replacements, LSA packages, BootExecute |
 | Protection | Defender exceptions and real-time protection, firewall openings, trusted root certificates |
 | Network | Hosts file, proxy, DNS servers |
+| File Explorer | Right-click menu items, Properties pages, drag-and-drop and icon add-ons |
 | Browsers | Chrome, Edge, Brave and Firefox extensions, and extensions forced by policy |
 | The rest | PATH folders, installed programs |
 
@@ -52,7 +53,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 
 - **It doesn't decide what is malware.** "Look closely" means unusual, not bad. "Usually harmless" isn't a guarantee.
 - **It isn't a safe way to run something you distrust.** The program really runs. Use a virtual machine for that.
-- **It doesn't track ordinary files.** It checks the files that run by themselves, not everything on the disk. Add-ons for File Explorer, such as extra right-click menu items, aren't checked yet.
+- **It doesn't track ordinary files.** It checks the files that run by themselves, not everything on the disk. Some newer apps add right-click menu items to Windows 11 through an app package. Those aren't covered yet.
 - **Malware with administrator rights can hide** from any tool that runs on the same PC.
 - **A link is a clue, not proof.** Names can be faked, and an honest program may use a name Residue doesn't recognise.
 

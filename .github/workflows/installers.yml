@@ -16,6 +16,7 @@ jobs:
       matrix:
         include:
           - { file: 7z2409-x64.msi, options: /qn, url: "https://www.7-zip.org/a/7z2409-x64.msi" }
+          - { file: 7z2409-x64.exe, options: /S, url: "https://www.7-zip.org/a/7z2409-x64.exe", older: "https://www.7-zip.org/a/7z2408-x64.exe" }
           - { file: npp.8.7.1.Installer.x64.exe, options: /S, url: "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.1/npp.8.7.1.Installer.x64.exe" }
           - { file: SteamSetup.exe, options: /S, url: "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe" }
           - { file: vlc-3.0.21-win64.exe, options: /S, url: "https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe" }
@@ -26,4 +27,4 @@ jobs:
         with:
           persist-credentials: false
       - shell: powershell
-        run: ./tests/installer.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -Options '${{ matrix.options }}'
+        run: ./tests/installer.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -Options '${{ matrix.options }}' -OlderUrl '${{ matrix.older }}'

@@ -40,7 +40,7 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.4.0'
+$ResidueVersion = '0.5.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -64,6 +64,10 @@ $Areas = [ordered]@{
         what = 'Code that runs inside the core of Windows.'
         why  = 'Drivers have full control of the PC. Hardware, VPNs, antivirus and game anti-cheat install them. Little else should.'
         undo = 'Uninstall the program or device it belongs to. Do not delete driver files by hand.' }
+    explorer  = @{ level = 'notice'; label = 'File Explorer add-on'; attack = ''
+        what = 'It adds something to File Explorer, such as a right-click menu item, a page in Properties or a small mark on icons.'
+        why  = 'Archive tools, editors and cloud storage do this. Add-ons that are libraries run inside File Explorer, so a bad one can slow it down, crash it or see the files you open.'
+        undo = 'Turn it off in the settings of the program it belongs to, or uninstall that program.' }
     file      = @{ level = 'notice'; label = 'File that runs by itself'; attack = 'T1554'
         what = 'The file kept its name and place, but its contents are different now.'
         why  = 'Updates do this all the time. Malware can do it too, because nothing new appears in any startup list.'
@@ -363,6 +367,73 @@ function Read-Extension([string]$local = $env:LOCALAPPDATA, [string]$roaming = $
     }
 }
 
+# Finds the library behind a component id such as {23170F69-40C1-278A-1000-000100020000}.
+function Get-ComponentFile([string]$clsid) {
+    foreach ($root in 'HKCU\Software\Classes', 'HKLM\Software\Classes', 'HKLM\Software\Classes\WOW6432Node') {
+        foreach ($kind in 'InprocServer32', 'LocalServer32') {
+            $key = Open-Key "$root\CLSID\$clsid\$kind"
+            if (-not $key) { continue }
+            # .NET add-ons name a Windows loader here and keep their own file in CodeBase.
+            $own = Get-Value $key 'CodeBase'
+            if ($own) { try { return ([Uri]$own).LocalPath } catch { return $own } }
+            $file = Get-Value $key ''
+            if ($file) { return $file }
+        }
+    }
+    ''
+}
+
+function Read-Explorer($roots = @('HKLM\Software\Classes', 'HKCU\Software\Classes'), $overlays = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers') {
+    $isId = '^\{[0-9A-Fa-f-]{36}\}$'
+    $found = [ordered]@{}
+    # One add-on is often registered for files, folders and drives. It is listed once, with all its places.
+    $add = {
+        param($id, $label, $place, $detail)
+        if (-not $found.Contains($id)) { $found[$id] = @{ label = $label; places = @(); detail = $detail } }
+        if ($found[$id].places -notcontains $place) { $found[$id].places += $place }
+    }
+    $addComponent = {
+        param($hive, $name, $value, $place)
+        $clsid = $(if ($value -match $isId) { $value } elseif ($name -match $isId) { $name } else { return })
+        $label = $name.Trim()
+        if ($label -match $isId) {
+            $label = $(if ($value -and $value -notmatch $isId) { $value } else { '' })
+            if (-not $label) { $key = Open-Key "$hive\Software\Classes\CLSID\$clsid"; if ($key) { $label = Get-Value $key '' } }
+            if (-not $label) { $label = $clsid }
+        }
+        & $add "$hive\$($clsid.ToLower())" $label $place @{ library = Get-ComponentFile $clsid; component = $clsid }
+    }
+    foreach ($root in $roots) {
+        $hive = $root.Substring(0, 4)
+        foreach ($class in '*', 'AllFilesystemObjects', 'Directory', 'Directory\Background', 'Folder', 'Drive', 'DesktopBackground') {
+            $on = @{ '*' = 'files'; AllFilesystemObjects = 'files and folders'; 'Directory\Background' = 'folder background'; DesktopBackground = 'desktop' }[$class]
+            if (-not $on) { $on = $class.ToLower() }
+            foreach ($kind in 'ContextMenuHandlers', 'PropertySheetHandlers', 'DragDropHandlers', 'CopyHookHandlers') {
+                $key = Open-Key "$root\$class\shellex\$kind"
+                if ($key) { foreach ($sub in Get-SubKeys $key explorer) { & $addComponent $hive $sub.name (Get-Value $sub.key '') "$on ($(($kind -creplace 'Handlers$', '' -creplace '([a-z])([A-Z])', '$1 $2').ToLower()))" } }
+            }
+            $key = Open-Key "$root\$class\shell"
+            if (-not $key) { continue }
+            foreach ($sub in Get-SubKeys $key explorer) {
+                $label = $sub.name
+                foreach ($n in 'MUIVerb', '') { $text = (Get-Value $sub.key $n) -replace '&', ''; if ($text -and $text[0] -ne '@') { $label = $text; break } }
+                $commandKey = $sub.key.OpenSubKey('command')
+                $command = $(if ($commandKey) { Get-Value $commandKey '' } else { '' })
+                $handler = Get-Value $sub.key 'ExplorerCommandHandler'
+                if ($command) { & $add "$hive\menu\$($sub.name)\$((Get-ProgramPath $command).ToLower())" $label "$on (menu)" @{ command = $command } }
+                elseif ($handler) { & $addComponent $hive $label $handler "$on (menu)" }
+            }
+        }
+    }
+    $key = Open-Key $overlays
+    if ($key) { foreach ($sub in Get-SubKeys $key explorer) { & $addComponent $overlays.Substring(0, 4) $sub.name (Get-Value $sub.key '') 'icon marks' } }
+    foreach ($id in $found.Keys) {
+        $f = $found[$id]
+        $f.detail.where = ($f.places | Sort-Object) -join ', '
+        New-Entry explorer $id $f.label $f.detail
+    }
+}
+
 function ConvertFrom-FirewallRule([string]$id, [string]$text) {
     $f = @{}
     foreach ($part in $text -split '\|') {
@@ -471,7 +542,7 @@ function Read-File($items) {
 $Readers = [ordered]@{
     startup = 'Read-Startup'; task = 'Read-Task'; service = 'Read-Service'; wmi = 'Read-Wmi'; hijack = 'Read-Hijack'
     defender = 'Read-Defender'; cert = 'Read-Cert'; hosts = 'Read-Hosts'; proxy = 'Read-Proxy'; dns = 'Read-Dns'
-    extension = 'Read-Extension'; firewall = 'Read-Firewall'; path = 'Read-Path'; program = 'Read-Program'
+    extension = 'Read-Extension'; explorer = 'Read-Explorer'; firewall = 'Read-Firewall'; path = 'Read-Path'; program = 'Read-Program'
 }
 
 function New-Snapshot {
@@ -488,6 +559,7 @@ function New-Snapshot {
         format  = 'residue-snapshot-1'
         taken   = (Get-Date).ToString("yyyy-MM-dd' at 'HH:mm:ss")
         admin   = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        areas   = @($Readers.Keys) + 'driver', 'file'
         unread  = [pscustomobject]$unread
         skipped = [pscustomobject]$script:Skipped
         items   = $items.ToArray()
@@ -525,8 +597,17 @@ function Test-Replaced($old, $new) {
     $a['size'] -ne $b['size'] -or $a['modified'] -ne $b['modified']
 }
 
+# Areas a snapshot says nothing about, with the reason. Version 0.4 and older could not read File Explorer add-ons.
+function Get-NotRead($snapshot) {
+    foreach ($p in $snapshot.unread.PSObject.Properties) { [pscustomobject]@{ Name = $p.Name; Value = $p.Value } }
+    $known = $(if ($snapshot.PSObject.Properties['areas']) { $snapshot.areas } else { @($Areas.Keys | Where-Object { $_ -ne 'explorer' }) })
+    foreach ($area in $Areas.Keys) {
+        if ($known -notcontains $area) { [pscustomobject]@{ Name = $area; Value = 'this snapshot was made by an older version of Residue' } }
+    }
+}
+
 function Compare-Snapshot($before, $after) {
-    $unread = @(foreach ($s in $before, $after) { foreach ($p in $s.unread.PSObject.Properties) { $p.Name } })
+    $unread = @(foreach ($s in $before, $after) { Get-NotRead $s | ForEach-Object Name })
     # The driver list comes from the same place as the service list.
     if ($unread -contains 'service') { $unread += 'driver' }
     $index = {
@@ -598,7 +679,7 @@ function Get-Signer([string]$path) {
 
 # Windows programs whose job is to run something else.
 $Runners = '^(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|bitsadmin|certutil)(\.exe)?$'
-$RunsCode = 'startup', 'task', 'service', 'driver', 'wmi', 'hijack'
+$RunsCode = 'startup', 'task', 'service', 'driver', 'wmi', 'hijack', 'explorer'
 
 # Reasons to look closer. These are clues, not proof.
 function Get-Clues($item) {
@@ -768,7 +849,7 @@ function New-Result($before, $after) {
         $warnings += 'One snapshot was taken as administrator and the other was not. An administrator can see more, so some differences may not be real. Take both the same way.'
     }
     foreach ($s in $before, $after) {
-        foreach ($p in $s.unread.PSObject.Properties) { $warnings += Get-UnreadText $p }
+        foreach ($p in Get-NotRead $s) { $warnings += Get-UnreadText $p }
         foreach ($p in $s.skipped.PSObject.Properties) { $warnings += "Some entries could not be read: $($Areas[$p.Name].label)." }
     }
     [pscustomobject]@{ format = 'residue-result-1'; before = $before.taken; after = $after.taken; program = $evidence.title; warnings = @($warnings | Select-Object -Unique); findings = $findings }

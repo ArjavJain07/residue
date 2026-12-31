@@ -16,7 +16,7 @@ function True($value, [string]$message = 'expected something true') { if (-not $
 
 function Snap($items, $unread = @{}, $admin = $false) {
     # Goes through JSON, as real snapshots do.
-    [pscustomobject]@{ format = 'residue-snapshot-1'; taken = 'now'; admin = $admin; unread = [pscustomobject]$unread; skipped = [pscustomobject]@{}; items = @($items) } |
+    [pscustomobject]@{ format = 'residue-snapshot-1'; taken = 'now'; admin = $admin; areas = @($Areas.Keys); unread = [pscustomobject]$unread; skipped = [pscustomobject]@{}; items = @($items) } |
         ConvertTo-Json -Depth 6 | ConvertFrom-Json
 }
 $temp = Join-Path ([IO.Path]::GetTempPath()) "residue-test-$PID"
@@ -146,7 +146,7 @@ try {
     }
     Test 'this PC: a real snapshot reads the main areas and compares cleanly with itself' {
         $s = New-Snapshot
-        foreach ($area in 'task', 'service', 'driver', 'cert', 'firewall', 'path', 'program', 'hijack') { True (@($s.items | Where-Object area -eq $area).Count) "nothing read for $area" }
+        foreach ($area in 'task', 'service', 'driver', 'cert', 'firewall', 'path', 'program', 'hijack', 'explorer', 'file') { True (@($s.items | Where-Object area -eq $area).Count) "nothing read for $area" }
         $copy = ConvertTo-Json $s -Depth 6 | ConvertFrom-Json
         Same @(Compare-Snapshot $copy $copy).Count 0
         Same @($s.items | Group-Object { "$($_.area)|$($_.id)" } | Where-Object { $_.Count -gt 1 -and $_.Name -notlike 'path|*' }).Count 0
@@ -236,6 +236,27 @@ try {
         $f = & $clues @{ maker = 'Contoso'; version = '1.0' } @{ maker = ''; version = '1.0' }
         Same $f.level 'high'; Same $f.clues.Count 2
         True ((& $clues @{ maker = 'Contoso'; version = '1' } @{ maker = 'Fabrikam'; version = '2' }).clues[0] -match 'from Contoso to Fabrikam')
+    }
+    Test 'explorer: add-ons are read once each, with their library or command' {
+        $base = "HKCU:\Software\ResidueTest-$PID"; $id = '{11111111-2222-3333-4444-555555555555}'
+        $set = { param($path, $value, $n = '(default)') $key = "HKCU:\Software\ResidueTest-$PID\$path"; $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($key.Substring(6)); $k.SetValue($(if ($n -eq '(default)') { '' } else { $n }), $value); $k.Close() }
+        try {
+            & $set '*\shellex\ContextMenuHandlers\Zip Tool' $id
+            & $set 'Directory\shellex\ContextMenuHandlers\Zip Tool' $id
+            & $set '*\shell\edit' 'Edit with &Tool'; & $set '*\shell\edit\command' "`"$notepad`" `"%1`""
+            & $set 'Overlays\  Marks' $id
+            & $set '*\shellex\ContextMenuHandlers\junk' 'not an id'
+            $found = @(Read-Explorer @("HKCU\Software\ResidueTest-$PID") "HKCU\Software\ResidueTest-$PID\Overlays")
+        } finally { Remove-Item -LiteralPath $base -Recurse -Force }
+        Same (($found | ForEach-Object name) -join ', ') 'Zip Tool, Edit with Tool'
+        Same $found[0].detail.where 'directory (context menu), files (context menu), icon marks'
+        Same (Get-ProgramPath $found[1].detail.command) $notepad
+    }
+    Test 'explorer: a snapshot from an older version does not report every add-on as new' {
+        $old = Snap @(); $old.PSObject.Properties.Remove('areas')
+        $r = New-Result $old (Snap (New-Entry explorer 'x' 'x' @{ library = $notepad }))
+        Same $r.findings.Count 0; True ($r.warnings -match 'File Explorer add-on \(this snapshot was made by an older version')
+        Same (New-Result (Snap @()) (Snap (New-Entry explorer 'x' 'x' @{ library = $notepad }))).findings.Count 1
     }
     Test 'files: snapshots from older versions still compare' {
         $e = New-Entry startup 'x' 'x' @{ command = $notepad }
