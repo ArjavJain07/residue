@@ -28,3 +28,28 @@ jobs:
           persist-credentials: false
       - shell: powershell
         run: ./tests/installer.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -Options '${{ matrix.options }}' -OlderUrl '${{ matrix.older }}'
+  # The same through the window, clicking through each installer's pages, from a copy packaged like a release.
+  window:
+    name: window ${{ matrix.file }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+        file: [vlc-3.0.21-win64.exe, SteamSetup.exe, npp.8.7.1.Installer.x64.exe]
+        include:
+          - { file: vlc-3.0.21-win64.exe, url: "https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe" }
+          - { file: SteamSetup.exe, url: "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe" }
+          - { file: npp.8.7.1.Installer.x64.exe, url: "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.1/npp.8.7.1.Installer.x64.exe" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: |
+          ./tests/package.ps1 "$env:RUNNER_TEMP\release.zip"
+          Expand-Archive "$env:RUNNER_TEMP\release.zip" "$env:RUNNER_TEMP\my release"
+          $app = (Get-ChildItem "$env:RUNNER_TEMP\my release" -Directory)[0].FullName
+          powershell -NoProfile -ExecutionPolicy Bypass -STA -File tests/window.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -App $app
+          exit $LASTEXITCODE
