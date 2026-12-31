@@ -8,11 +8,13 @@ Residue only reads your system. It never changes, removes or uploads anything. T
 
 ## Use it
 
-You need Windows 10 or 11. There is nothing to install. Download this repository, open PowerShell in its folder, and give Residue the installer you want to run:
+You need Windows 10 or 11. There is nothing to install. Download the ZIP from the [latest release](https://github.com/ArjavJain07/residue/releases/latest) and extract it. Open PowerShell in the extracted folder, and give Residue the installer you want to run:
 
 ```powershell
-.\residue watch C:\Users\you\Downloads\setup.exe
+.\residue.cmd watch C:\Users\you\Downloads\setup.exe
 ```
+
+Type the `.cmd` ending, too. Without it, Windows may refuse to run the script.
 
 Residue takes a snapshot and starts the installer. Finish installing, return to PowerShell and press Enter.
 
@@ -24,7 +26,7 @@ Windows changes things by itself, too. Residue links changes to your installer b
 
 To see everything, open PowerShell as administrator first. Without it, Residue can't read antivirus exceptions and tells you so. The installer then starts with administrator rights, too.
 
-For an app from the Microsoft Store, or anything else that isn't an installer file, do it in two steps. Run `.\residue before`, make your change, then run `.\residue after`.
+For an app from the Microsoft Store, or anything else that isn't an installer file, do it in two steps. Run `.\residue.cmd before`, make your change, then run `.\residue.cmd after`.
 
 ## What it checks
 
@@ -41,9 +43,9 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 
 ## For experienced users
 
-- `.\residue after -Json` and `.\residue compare a.json b.json -Json` print structured results for scripts.
-- `.\residue show` lists the current state without comparing.
-- `.\residue watch setup.exe "/S" -Json` passes options to the installer and doesn't wait for a key press. It waits only for the installer's own process, not for others it may leave running.
+- `.\residue.cmd after -Json` and `.\residue.cmd compare a.json b.json -Json` print structured results for scripts.
+- `.\residue.cmd show` lists the current state without comparing.
+- `.\residue.cmd watch setup.exe "/S" -Json` passes options to the installer and doesn't wait for a key press. It waits only for the installer's own process, not for others it may leave running.
 - `-Deep` fingerprints whole files. The default looks at size, date, and the first and last 64 KB, which is much faster but can miss a careful forgery.
 - `-Name` keeps several baselines apart, and `-Folder` stores them elsewhere, for example outside a test virtual machine.
 - Findings carry MITRE ATT&CK technique IDs, and new or changed programs are checked for a valid signature.

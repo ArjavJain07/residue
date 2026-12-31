@@ -1003,7 +1003,7 @@ function Test-Running($process) {
 }
 
 function Invoke-Watch {
-    if (-not $First) { throw 'Name the installer: .\residue watch C:\Users\you\Downloads\setup.exe' }
+    if (-not $First) { throw 'Name the installer: .\residue.cmd watch C:\Users\you\Downloads\setup.exe' }
     if (-not (Test-Path -LiteralPath $First -PathType Leaf)) { throw "There is no file at $First" }
     $installer = (Resolve-Path -LiteralPath $First).ProviderPath
     if ($installer -notmatch '\.(exe|msi|bat|cmd)$') { throw 'Residue can start .exe, .msi, .bat and .cmd files. For anything else, use before and after.' }
@@ -1052,28 +1052,28 @@ function Invoke-Residue {
         'help' {
             Write-Host 'Residue shows what a program really changed on your PC. It only reads.'
             Write-Host ''
-            Write-Host '  .\residue watch FILE    do it all: snapshot, start the installer FILE, compare'
+            Write-Host '  .\residue.cmd watch FILE    do it all: snapshot, start the installer FILE, compare'
             Write-Host ''
             Write-Host '  Or step by step:'
-            Write-Host '  .\residue before        take a snapshot, then install your program'
-            Write-Host '  .\residue after         compare, and open the report'
-            Write-Host '  .\residue show          list what starts by itself or weakens protection now'
-            Write-Host '  .\residue compare A B   compare two snapshot files'
+            Write-Host '  .\residue.cmd before        take a snapshot, then install your program'
+            Write-Host '  .\residue.cmd after         compare, and open the report'
+            Write-Host '  .\residue.cmd show          list what starts by itself or weakens protection now'
+            Write-Host '  .\residue.cmd compare A B   compare two snapshot files'
             Write-Host ''
             Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -NoPrompt   -Deep   -Force'
         }
         'watch' { Invoke-Watch }
         'before' {
             $snapshot = Save-Before
-            Write-Host "Now install your program, then run: .\residue after$(if ($Name -ne 'default') { " -Name $Name" })"
+            Write-Host "Now install your program, then run: .\residue.cmd after$(if ($Name -ne 'default') { " -Name $Name" })"
             if (-not $snapshot.admin) { Write-Host 'Tip: to see everything, run both steps as administrator.' }
         }
         'after' {
-            if (-not (Test-Path -LiteralPath $beforeFile)) { throw "There is no `"before`" snapshot called '$Name'. Run .\residue before first." }
+            if (-not (Test-Path -LiteralPath $beforeFile)) { throw "There is no `"before`" snapshot called '$Name'. Run .\residue.cmd before first." }
             Compare-WithNow
         }
         'compare' {
-            if (-not $First -or -not $Second) { throw 'Give two snapshot files: .\residue compare before.json after.json' }
+            if (-not $First -or -not $Second) { throw 'Give two snapshot files: .\residue.cmd compare before.json after.json' }
             Publish-Result (New-Result (Import-Snapshot $First) (Import-Snapshot $Second))
         }
         'show' {

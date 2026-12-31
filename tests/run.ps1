@@ -136,7 +136,7 @@ try {
     }
     Test 'command line: errors are clear and existing snapshots are kept' {
         $out = & $tool after -Folder $temp -Name nothing 6>&1 | Out-String
-        True ($out -match 'Run .\\residue before first') $out
+        True ($out -match 'Run .\\residue.cmd before first') $out
         Set-Content "$temp\kept-before.json" 'precious'
         $out = & $tool before -Folder $temp -Name kept 6>&1 | Out-String
         True ($out -match 'already exists') $out
@@ -286,6 +286,15 @@ try {
         Same $r.program "it's a setup.cmd"
         Same @(Get-ChildItem "$temp\w" -Filter 'it-s-a-setup-*-before.json').Count 1
         if ($Live) { True (@($r.findings | Where-Object { $_.change -eq 'added' -and $_.name -eq 'ResidueWatch' }).Count) 'change not found' }
+    }
+    Test 'start: the documented command works with the default Windows script setting' {
+        # Without ".cmd", PowerShell picks residue.ps1, which Windows blocks for most people.
+        foreach ($file in 'README.md', 'residue.ps1') {
+            True (-not ([IO.File]::ReadAllText("$PSScriptRoot\..\$file") -match '\.\\residue (watch|before|after|show|compare)')) "$file leaves out .cmd"
+        }
+        $root = (Resolve-Path "$PSScriptRoot\..").Path.Replace("'", "''")
+        $out = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Restricted -Command "Set-Location -LiteralPath '$root'; .\residue.cmd help" | Out-String
+        True ($out -match 'residue\.cmd watch FILE') $out
     }
     if ($Live) {
         Test 'live: real changes are found' {
