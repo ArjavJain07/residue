@@ -41,7 +41,7 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.7.0'
+$ResidueVersion = '0.8.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -691,6 +691,39 @@ function Get-Signer([string]$path) {
 $Runners = '^(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|bitsadmin|certutil)(\.exe)?$'
 $RunsCode = 'startup', 'task', 'service', 'driver', 'wmi', 'hijack', 'explorer'
 
+# Explanations for well-known names, from names.txt. Residue works without that file.
+$NamesFile = Join-Path $PSScriptRoot 'names.txt'
+$script:KnownNames = $null
+function Get-KnownNames {
+    if ($null -eq $script:KnownNames) {
+        $script:KnownNames = @(if (Test-Path -LiteralPath $NamesFile) {
+            foreach ($line in [IO.File]::ReadAllLines($NamesFile)) {
+                $part = @($line -split '\|', 4 | ForEach-Object { $_.Trim() })
+                if ($line -notmatch '^\s*(#|$)' -and $part.Count -eq 4) { [pscustomobject]@{ area = $part[0]; name = $part[1]; maker = $part[2]; text = $part[3] } }
+            }
+        })
+    }
+    $script:KnownNames
+}
+
+# Microsoft also signs drivers of other companies. That signature does not mean Microsoft made them.
+function Test-Maker([string]$signer, [string]$maker) {
+    $signer.StartsWith($maker, [StringComparison]::OrdinalIgnoreCase) -and ($maker -ne 'Microsoft' -or $signer -notlike '*Hardware Compatibility*')
+}
+
+# Looks up a name and says whether the signature fits it. Returns nothing if the name is unknown or cannot be checked.
+function Find-KnownName($item, [string]$program) {
+    $file = ($program -split '[\\/]')[-1]
+    # A shared Windows program says nothing about the code it is told to run.
+    if (-not $file -or $file -match $Runners -or $file -eq 'svchost.exe') { return }
+    $name = $(if ('service', 'driver' -contains $item.area) { $item.id } else { $item.name })
+    $known = Get-KnownNames | Where-Object { $_.area -eq $item.area -and $name -like $_.name } | Select-Object -First 1
+    if (-not $known) { return }
+    $signer = Get-Signer $program
+    if ($signer.state -ne 'valid') { return }
+    [pscustomobject]@{ text = $known.text; maker = $known.maker; signer = $signer.name; fits = Test-Maker $signer.name $known.maker }
+}
+
 # Reasons to look closer. These are clues, not proof.
 function Get-Clues($item) {
     $d = Get-Fields $item.detail
@@ -713,6 +746,9 @@ function Get-Clues($item) {
         $signer = Get-Signer $program
         if ($signer.state -eq 'none') { 'The file is not signed, so Windows cannot confirm who made it.' }
         if ($signer.state -eq 'bad') { "The file's signature is not valid ($($signer.name))." }
+        $known = Find-KnownName $item $program
+        # Other makers rename themselves now and then, so only Windows' own names are strict.
+        if ($known -and -not $known.fits -and $known.maker -eq 'Microsoft') { "It uses the name of a part of Windows, but its file is signed by $($known.signer.TrimEnd('.')), not Microsoft." }
     }
     if ($item.area -eq 'task' -and $d['hidden'] -eq 'True') { 'The task is marked as hidden, so Task Scheduler does not show it by default.' }
     if ($d['forced'] -eq 'True') { 'It is installed by a policy, so the browser will not let you remove it. This is normal only on a work or school PC.' }
@@ -819,7 +855,7 @@ function Get-Link($item, [string]$publisher, $evidence) {
 function Add-Explanation($change, $evidence = $null) {
     $item = $change.item
     $about = $Areas[$item.area]
-    $clues = @(); $level = 'info'; $publisher = ''
+    $clues = @(); $level = 'info'; $publisher = ''; $knownText = ''
     if ($change.change -ne 'removed') {
         $clues = @($(if ($item.area -eq 'file') { Get-FileClues $change } else { Get-Clues $item }))
         $level = $(if ($clues.Count) { 'high' } else { $about.level })
@@ -830,10 +866,14 @@ function Add-Explanation($change, $evidence = $null) {
             $publisher = Get-Signer $program | Where-Object state -eq 'valid' | ForEach-Object name
         }
     }
+    if ($change.change -ne 'removed' -and $program) {
+        $known = Find-KnownName $item $program
+        if ($known -and $known.fits) { $knownText = $known.text }
+    }
     $link = $(if ($evidence -and $evidence.title) { Get-Link $item $publisher $evidence } else { '' })
     [pscustomobject]@{
         level = $level; link = $link; change = $change.change; status = $change.change; note = ''; area = $item.area; label = $about.label; name = $item.name; id = $item.id
-        publisher = [string]$publisher; detail = $item.detail; fields = $change.fields
+        publisher = [string]$publisher; known = $knownText; detail = $item.detail; fields = $change.fields
         uses = @($(if ($item.PSObject.Properties['uses']) { $item.uses })); clues = $clues
         what = $about.what; why = $about.why; undo = $about.undo; attack = $about.attack
     }
@@ -925,7 +965,7 @@ function New-Leftovers($before, $after, $now) {
         $files = @(Get-ChildItem -LiteralPath $folder.path -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1000)
         [pscustomobject]@{
             level = 'info'; link = "This is where $($folder.name) was installed."; change = 'added'; status = 'still there'; note = ''; area = 'folder'
-            label = 'Program folder'; name = $folder.path; id = $folder.path; publisher = ''; fields = @(); uses = @(); clues = @(); attack = ''
+            label = 'Program folder'; name = $folder.path; id = $folder.path; publisher = ''; known = ''; fields = @(); uses = @(); clues = @(); attack = ''
             detail = [pscustomobject]@{ files = $(if ($files.Count -eq 1000) { '1000 or more' } else { [string]$files.Count }) }
             what = 'The program was installed in this folder, and the folder is still here.'
             why = 'Uninstallers often keep settings, logs or files you saved there.'
@@ -990,6 +1030,7 @@ function Write-Result($result) {
         foreach ($f in $group.findings) {
             Write-Clean "  $($f.label), $($f.status): $($f.name)" White
             if ($f.note) { Write-Clean "      $($f.note)" }
+            if ($f.known) { Write-Clean "      $($f.known)" }
             if ($f.publisher) { Write-Clean "      signed by $($f.publisher)" }
             foreach ($c in $f.clues) { Write-Clean "      ! $c" $colors[$group.key] }
             if ($group.key -ne 'other' -and $result.program -and -not $f.link) { Write-Clean "      no clear link to $($result.program)" }
@@ -1008,6 +1049,7 @@ function ConvertTo-Report($result) {
         if ($group.about) { "<p class=`"quiet`">$(& $e $group.about)</p>" }
         foreach ($f in $group.findings) {
             "<details$(if ($group.key -eq 'high') { ' open' })><summary><span class=`"kind`">$(& $e $f.label), $($f.status)</span><strong>$(& $e $f.name)</strong>"
+            if ($f.known) { "<span class=`"by`">$(& $e $f.known)</span>" }
             if ($f.publisher) { "<span class=`"by`">Signed by $(& $e $f.publisher)</span>" }
             '</summary><div>'
             & $list 'clues' $f.clues

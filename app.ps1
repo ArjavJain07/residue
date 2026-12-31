@@ -296,6 +296,7 @@ function New-Card($f, $program, [string]$group) {
     $text = New-Object Windows.Controls.StackPanel
     [void]$text.Children.Add((New-Text "$($f.label), $($f.status)" 'Soft'))
     $name = New-Text $f.name; $name.FontWeight = 'SemiBold'; $name.FontSize = 16; [void]$text.Children.Add($name)
+    if ($f.known) { [void]$text.Children.Add((New-Text $f.known '' '' '0,2,0,2')) }
     if ($f.publisher) { [void]$text.Children.Add((New-Text "Signed by $($f.publisher)" 'Soft')) }
     $head.Content = $text
     [Windows.Automation.AutomationProperties]::SetName($head, "$($f.label), $($f.status): $($f.name)")

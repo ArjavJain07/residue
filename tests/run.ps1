@@ -1,6 +1,7 @@
 # Runs all tests. No extra modules are needed: powershell -File tests\run.ps1
 # -Live also changes this PC for a moment (startup entry, task, hosts line). Use it only on a throwaway machine.
-param([switch]$Live)
+# -Only and -Not choose tests by title (regular expressions), so that parts can run at the same time.
+param([switch]$Live, [string]$Only = '', [string]$Not = '')
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $tool = Join-Path $PSScriptRoot '..\residue.ps1'
@@ -8,7 +9,9 @@ $tool = Join-Path $PSScriptRoot '..\residue.ps1'
 
 $script:Failures = 0
 function Test([string]$title, [scriptblock]$body) {
-    try { & $body; Write-Host "ok    $title" -ForegroundColor Green }
+    if ($title -notmatch $Only -or ($Not -and $title -match $Not)) { return }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try { & $body; Write-Host "ok    $title ($([int]$clock.Elapsed.TotalSeconds) s)" -ForegroundColor Green }
     catch { $script:Failures++; Write-Host "FAIL  $title`n      $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" -ForegroundColor Red }
 }
 function Same($actual, $expected) { if ([string]$actual -cne [string]$expected) { throw "expected [$expected] but got [$actual]" } }
@@ -319,6 +322,43 @@ try {
             Same (Select-Install) 'vlc-20270102-100000'; $script:First = 'nope'
             True ((& $fails) -match 'No saved install has "nope"')
         } finally { $script:Folder, $script:First, $script:Name, $script:NameGiven = $saved }
+    }
+    Test 'names: every line in names.txt is complete and careful' {
+        $lines = @([IO.File]::ReadAllLines($NamesFile) | Where-Object { $_ -notmatch '^\s*(#|$)' })
+        Same @(Get-KnownNames).Count $lines.Count
+        $seen = @{}
+        foreach ($k in Get-KnownNames) {
+            $where = "$($k.area) $($k.name)"
+            True ('service', 'driver', 'startup', 'task' -contains $k.area) "${where}: unknown area"
+            True ($k.name.Trim('*').Length -ge 3 -and $k.maker.Length -ge 3) "${where}: name or maker is too short"
+            True ($k.text -match '^[A-Z].{10,160}\.$') "${where}: write one or two short sentences"
+            True ($k.text -notmatch '\b(safe|harmless|trusted|malware|virus)\b') "${where}: explain it, but do not judge it"
+            True (-not $seen[$where]) "${where}: listed twice"; $seen[$where] = $true
+        }
+    }
+    $signed = {
+        param($area, $id, $name, $path, $state, $by, $library = '')
+        $script:Signers[$path] = [pscustomobject]@{ state = $state; name = $by }
+        $entry = New-Entry $area $id $name $(if ($library) { @{ command = '%SystemRoot%\System32\svchost.exe -k x'; library = $library } } else { @{ command = $path } })
+        (New-Result (Snap @()) (Snap $entry)).findings[0]
+    }
+    Test 'names: explained only with the expected signature' {
+        $f = & $signed service 'BITS' 'BITS' 'C:\n\1.dll' valid 'Microsoft Windows' 'C:\n\1.dll'
+        True ($f.known -match '^Downloads updates'); Same $f.level 'notice'
+        $f = & $signed service 'BITS' 'BITS' 'C:\n\2.dll' valid 'Fabrikam Inc.' 'C:\n\2.dll'
+        Same $f.known ''; Same $f.level 'high'; True ($f.clues[0] -match 'name of a part of Windows, but its file is signed by Fabrikam Inc, not Microsoft')
+        $f = & $signed service 'BITS' 'BITS' 'C:\n\3.dll' valid 'Microsoft Windows Hardware Compatibility Publisher' 'C:\n\3.dll'
+        Same $f.known ''; Same $f.level 'high'
+        Same (& $signed service 'BITS' 'BITS' 'C:\n\4.dll' none '' 'C:\n\4.dll').known ''
+        Same (& $signed startup 'k' 'Steam' 'C:\n\5.exe' valid 'Fabrikam').level 'notice'
+    }
+    Test 'names: a Windows tool that runs something else is never explained' {
+        $f = (New-Result (Snap @()) (Snap (New-Entry startup 'k' 'SecurityHealth' @{ command = "$env:SystemRoot\System32\rundll32.exe C:\x\evil.dll,Run" }))).findings[0]
+        Same $f.known ''
+        Same (New-Result (Snap @()) (Snap (New-Entry service 'BITS' 'BITS' @{ command = '%SystemRoot%\System32\svchost.exe -k x' }))).findings[0].known ''
+    }
+    Test 'names: shown in the report' {
+        True ((ConvertTo-Report ([pscustomobject]@{ mode = 'changes'; before = 'a'; after = 'b'; program = ''; warnings = @(); findings = @(& $signed startup 'k' 'Steam' 'C:\n\6.exe' valid 'Valve Corp.') })) -match 'Opens Steam when you sign in\.</span>')
     }
     Test 'watch: refuses missing and unsuitable files before doing anything' {
         [IO.File]::WriteAllText("$temp\notes.txt", 'x')

@@ -13,6 +13,10 @@ powershell -ExecutionPolicy Bypass -STA -File tests\app.ps1
 
 To try real installers on GitHub's temporary machines, start the **Real installers** workflow from the Actions tab.
 
+## Explain a name
+
+This is a good first contribution, and it needs no code. If Residue showed you a name you had to look up, add a line to [names.txt](names.txt). The top of that file explains the format. Find out what the name does from its maker's own website, and mention that page in your pull request. The tests check the format.
+
 ## Add a place to check
 
 1. Write a `Read-Something` function in `residue.ps1` that returns `New-Entry area id name @{ details }`. The `id` must stay the same between two runs.

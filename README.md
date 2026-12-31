@@ -36,6 +36,8 @@ A report opens in your browser. This one is [made from invented data](docs/examp
 
 Windows changes things by itself, too. Residue links changes to your installer by name, maker, signature and folder, and lists the others separately. Anything that deserves a close look stays at the top, linked or not.
 
+For well-known names, such as Windows' own `BITS` service, Residue adds a short explanation, but only if the file's signature fits the name. The explanations are in [names.txt](names.txt).
+
 To see everything, open PowerShell as administrator first. Without it, Residue can't read antivirus exceptions and tells you so. The installer then starts with administrator rights, too.
 
 For an app from the Microsoft Store, or anything else that isn't an installer file, do it in two steps. Run `.\residue.cmd before`, make your change, then run `.\residue.cmd after`.

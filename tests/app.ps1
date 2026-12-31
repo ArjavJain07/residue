@@ -1,6 +1,7 @@
 # Opens the real window off-screen, presses its buttons and checks every page.
 # -Pictures FOLDER also saves a picture of each page. -Live adds a startup entry for a moment, for throwaway machines only.
-param([switch]$Live, [string]$Pictures)
+# -Only and -Not choose tests by title (regular expressions). The ones from 'watches' to 'unfinished' need each other.
+param([switch]$Live, [string]$Pictures, [string]$Only = '', [string]$Not = '')
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $temp = Join-Path ([IO.Path]::GetTempPath()) "residue-app-$PID"
@@ -9,7 +10,9 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) "residue-app-$PID"
 
 $script:Failures = 0
 function Test([string]$title, [scriptblock]$body) {
-    try { & $body; Write-Host "ok    $title" -ForegroundColor Green }
+    if ($title -notmatch $Only -or ($Not -and $title -match $Not)) { return }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try { & $body; Write-Host "ok    $title ($([int]$clock.Elapsed.TotalSeconds) s)" -ForegroundColor Green }
     catch { $script:Failures++; Write-Host "FAIL  $title`n      $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" -ForegroundColor Red }
 }
 function Same($actual, $expected) { if ([string]$actual -cne [string]$expected) { throw "expected [$expected] but got [$actual]" } }
@@ -95,12 +98,14 @@ try {
         $snap = { param($items) [pscustomobject]@{ format = 'residue-snapshot-1'; taken = '10:00'; admin = $true; areas = @($Areas.Keys); unread = [pscustomobject]@{}; skipped = [pscustomobject]@{}; items = @($items); installer = [pscustomobject]@{ file = 'FreeVideoConverter-setup.exe'; product = 'Free Video Converter'; company = ''; signer = '' } } | ConvertTo-Json -Depth 6 | ConvertFrom-Json }
         $items = @((New-Entry task '\VideoConverter\Sync' 'VideoConverter\Sync' @{ command = 'powershell.exe -WindowStyle Hidden -File C:\Users\Public\sync.ps1'; hidden = $true; triggers = 'Logon' }),
             (New-Entry program 'HKLM\fvc' 'Free Video Converter' @{ version = '2.1' }), (New-Entry firewall 'fw' 'Video Converter' @{ command = 'C:\Program Files\Free Video Converter\vc.exe' }),
-            (New-Entry startup 'odd' "<b>_odd`n{x}</b>" @{ command = 'C:\odd\odd.exe' }))
+            (New-Entry service 'BITS' 'BITS' @{ command = 'C:\n\bits.exe' }), (New-Entry startup 'odd' "<b>_odd`n{x}</b>" @{ command = 'C:\odd\odd.exe' }))
+        $script:Signers['C:\n\bits.exe'] = [pscustomobject]@{ state = 'valid'; name = 'Microsoft Windows' }
         Show-Result (New-Result (& $snap @()) (& $snap $items)) ''
         Wait-Page ResultPage; Save-Picture '6-result'
         $text = @(Get-AllText $script:Ui.ResultList)
         foreach ($wanted in 'What changed with Free Video Converter', 'Look closely (1)', '<b>_odd {x}</b>') { True ($text -contains $wanted) "missing: $wanted" }
         True (($text -join '|') -match 'The task is marked as hidden') 'risky findings should start open'
+        True (($text -join '|') -match 'Downloads updates and other files') 'the explanation of a known name should show without opening the card'
         $before = $text.Count
         $script:Ui.ResultList.Children | Where-Object { $_ -is [Windows.Controls.Border] } | ForEach-Object { $_.Child.Children[0].IsChecked = $true }
         True (@(Get-AllText $script:Ui.ResultList).Count -gt $before) 'opening a card shows nothing'
