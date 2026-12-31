@@ -104,6 +104,20 @@ try {
         True (@(Get-AllText $script:Ui.ResultList).Count -gt $text.Count) 'opening a list shows nothing'
         Press $script:Ui.BackButton; Wait-Page HomePage; True ($script:Ui.CheckText.Text -match 'Last check'); Same $script:Ui.SavedList.Children.Count $before
     }
+    Test 'app: buttons open the right place, and known things move down' {
+        $items = @((New-Entry service 'Odd' 'Odd service' @{ command = 'C:\n\odd.exe' }), (New-Entry startup 'x' 'Odd start' @{ command = 'C:\Users\Public\x.exe' }))
+        $script:Signers['C:\n\odd.exe'] = [pscustomobject]@{ state = 'none'; name = '' }; $script:Quiet = $true
+        $snap = [pscustomobject]@{ format = 'residue-snapshot-1'; taken = '10:00'; admin = $true; areas = @($Areas.Keys); unread = [pscustomobject]@{}; skipped = [pscustomobject]@{}; items = $items } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        [void][IO.Directory]::CreateDirectory("$temp\snapshots"); Show-Result (New-Check $snap) "$temp\snapshots\buttons.html"
+        $press = { param($card, $label)
+            $c = @($script:Ui.ResultList.Children | Where-Object { $_ -is [Windows.Controls.Border] -and (@(Get-AllText $_) -contains $card) })[0].Child; $c.Children[0].IsChecked = $true
+            $b = @($c.Children[1].Children[-1].Children | Where-Object Content -eq $label); if (-not $b.Count) { throw "no button $label on $card" }; Save-Picture "10-$label"; Press $b[0] }
+        & $press 'Odd start' 'Open Startup apps'; Same $script:Opened.file 'ms-settings:startupapps'
+        & $press 'Odd service' 'Look it up online'; Same $script:Opened.file 'https://duckduckgo.com/?q=Odd%20service%20odd.exe%20Windows'
+        & $press 'Odd start' 'I know this one'
+        $text = @(Get-AllText $script:Ui.ResultList); True ($text -contains 'You know these (1)'); True (-not ($text -match '^Look closely')); True ([IO.File]::ReadAllText("$temp\snapshots\buttons.html") -match 'You know these')
+        & $press 'Odd start' 'Point it out again'; True (@(Get-AllText $script:Ui.ResultList) -contains 'Look closely (1)'); $script:Quiet = $false
+    }
     Test 'app: shows findings with details, and odd names as plain text' {
         $snap = { param($items) [pscustomobject]@{ format = 'residue-snapshot-1'; taken = '10:00'; admin = $true; areas = @($Areas.Keys); unread = [pscustomobject]@{}; skipped = [pscustomobject]@{}; items = @($items); installer = [pscustomobject]@{ file = 'FreeVideoConverter-setup.exe'; product = 'Free Video Converter'; company = ''; signer = '' } } | ConvertTo-Json -Depth 6 | ConvertFrom-Json }
         $items = @((New-Entry task '\VideoConverter\Sync' 'VideoConverter\Sync' @{ command = 'powershell.exe -WindowStyle Hidden -File C:\Users\Public\sync.ps1'; hidden = $true; triggers = 'Logon' }),

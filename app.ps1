@@ -301,6 +301,29 @@ function Add-CardBody($body, $f, $program, [string]$group) {
     if ($f.link) { [void]$body.Children.Add((New-Text "Link to ${program}: $($f.link)" '' '' '0,0,0,8')) }
     elseif ($program -and $group -ne 'other') { [void]$body.Children.Add((New-Text "Link to ${program}: none found. That doesn't make it harmless." '' '' '0,0,0,8')) }
     if ($f.change -ne 'removed') { [void]$body.Children.Add((New-Text "If you don't want it: $($f.undo)")) }
+    $row = New-Object Windows.Controls.WrapPanel; $row.Margin = '0,8,0,0'
+    $add = { param($label, $tip, $tag, $click) $b = New-Object Windows.Controls.Button; $b.Content = $label; $b.ToolTip = $tip; $b.Tag = $tag; $b.Margin = '0,4,8,0'; $b.Add_Click($click); [void]$row.Children.Add($b) }
+    foreach ($a in Get-Actions $f) { & $add $a.label $a.tip $a { Open-Action $this.Tag } }
+    if ($script:Result.mode -eq 'check' -and $f.mark) {
+        if ($f.familiar) { & $add 'Point it out again' 'Removes your mark' $f { Switch-Known $this.Tag } }
+        else { & $add 'I know this one' 'Later checks stop pointing it out, unless it changes' $f { Switch-Known $this.Tag } }
+    }
+    if ($row.Children.Count) { [void]$body.Children.Add($row) }
+}
+
+# These open a page of Windows, a folder or the browser. Residue itself changes nothing there.
+function Open-Action($a) {
+    $script:Opened = $a
+    if ($script:Quiet) { return }
+    try { if ($a.arguments) { Start-Process $a.file $a.arguments } else { Start-Process $a.file } }
+    catch { [void][Windows.MessageBox]::Show($script:Window, "Windows could not open this.`n`n$($_.Exception.Message)", 'Residue') }
+}
+function Switch-Known($f) {
+    try { Set-Known $f (-not $f.familiar) } catch { [void][Windows.MessageBox]::Show($script:Window, $_.Exception.Message, 'Residue'); return }
+    $offset = $script:Ui.ResultScroll.VerticalOffset
+    if ($script:Report) { Save-Text $script:Report (ConvertTo-Report $script:Result) }
+    Show-Result $script:Result $script:Report
+    $script:Ui.ResultScroll.UpdateLayout(); $script:Ui.ResultScroll.ScrollToVerticalOffset($offset)
 }
 
 function New-Card($f, $program, [string]$group) {
@@ -335,7 +358,7 @@ function Show-Result($result, [string]$report) {
     else { & $add (New-Text "This shows changes. It can't tell whether something is malware. If you don't recognise something, look up its name before you act." 'Soft') }
     foreach ($w in $result.warnings) { & $add (New-Text $w '' 'Notice' '0,8,0,0') }
     if (-not @($result.findings).Count) { & $add (New-Text (Get-NothingText $result) 'H2') }
-    $color = @{ high = 'High'; notice = 'Notice'; info = 'Info'; other = 'Info'; new = 'Info' }
+    $color = @{ high = 'High'; notice = 'Notice'; info = 'Info'; other = 'Info'; new = 'Info'; known = 'Info' }
     foreach ($g in Get-Groups $result) {
         & $add (New-Text "$($g.title) ($($g.findings.Count))" 'H2' $color[$g.key])
         if ($g.about) { & $add (New-Text $g.about 'Soft' '' '0,0,0,8') }
@@ -375,7 +398,7 @@ function New-Window {
     Set-Theme $(if ($light -eq 0) { 'dark' } else { 'light' })
     $script:Window.Icon = New-Icon
 
-    $script:Job = $null; $script:Process = $null; $script:Report = ''; $script:Result = $null; $script:Copy = ''; $script:Quiet = $false
+    $script:Job = $null; $script:Process = $null; $script:Report = ''; $script:Result = $null; $script:Copy = ''; $script:Opened = $null; $script:Quiet = $false
     $script:Shared = [hashtable]::Synchronized(@{ text = ''; done = 0; total = 0 })
     $script:Runspace = [RunspaceFactory]::CreateRunspace(); $script:Runspace.Open()
     $setup = [PowerShell]::Create(); $setup.Runspace = $script:Runspace

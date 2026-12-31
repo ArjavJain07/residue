@@ -4,6 +4,8 @@
 .DESCRIPTION
     residue watch FILE    Do everything in one go: snapshot, start the installer, compare, open a report.
     residue check         Look at this PC as it is now, and show what is new since the last check.
+    residue know NAME     Mark something from the last check as known, so that later checks don't point it out.
+    residue forget NAME   Undo that.
     residue before        Take a snapshot before you install something.
     residue after         Take another one, compare them and open a report.
     residue leftovers     After uninstalling a program, show what it left behind.
@@ -32,7 +34,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][ValidateSet('watch', 'check', 'before', 'after', 'leftovers', 'share', 'show', 'compare', 'help')][string]$Command = 'help',
+    [Parameter(Position = 0)][ValidateSet('watch', 'check', 'know', 'forget', 'before', 'after', 'leftovers', 'share', 'show', 'compare', 'help')][string]$Command = 'help',
     [Parameter(Position = 1)][string]$First,
     [Parameter(Position = 2)][string]$Second,
     [ValidatePattern('^[A-Za-z0-9_-]{1,40}$')][string]$Name = 'default',
@@ -46,7 +48,7 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.10.0'
+$ResidueVersion = '0.11.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -121,6 +123,10 @@ $Areas = [ordered]@{
     program   = @{ level = 'info'; label = 'Installed program'; attack = ''
         what = 'It appears in the list of installed apps.'
         why  = 'This is normal. Check that you recognise every new name, because some installers add extra software.'
+        undo = 'Open Settings, Apps, and uninstall it.' }
+    app       = @{ level = 'info'; label = 'App package'; attack = ''
+        what = 'An app from the Microsoft Store, or one that was installed the same way.'
+        why  = 'Many of these run with limited access to your PC. Some have full access, like ordinary programs.'
         undo = 'Open Settings, Apps, and uninstall it.' }
 }
 $LevelNames = [ordered]@{ high = 'Look closely'; notice = 'Worth knowing'; info = 'Usually harmless' }
@@ -489,6 +495,85 @@ function Read-Program {
 }
 
 # Every existing file named in a command: the program itself, and any script or library handed to it.
+# Apps from the Store and other app packages. Start-up entries and menu items are declared in the package's own manifest.
+# The version is part of the folder name and changes often, so neither belongs in the details that are compared.
+$AppModel = 'HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel'
+function Get-PackageSigner([string]$dir) {
+    $file = Join-Path $dir 'AppxSignature.p7x'
+    if (-not [IO.File]::Exists($file)) { return }
+    if (-not ('Security.Cryptography.Pkcs.SignedCms' -as [type])) { Add-Type -AssemblyName $(if ($PSVersionTable.PSVersion.Major -ge 6) { 'System.Security.Cryptography.Pkcs' } else { 'System.Security' }) }
+    try {
+        # Four bytes, "PKCX", come before the actual signature.
+        $bytes = [IO.File]::ReadAllBytes($file); $cms = New-Object Security.Cryptography.Pkcs.SignedCms
+        $cms.Decode([byte[]]$bytes[4..($bytes.Length - 1)]); $cms.SignerInfos[0].Certificate
+    } catch { }
+}
+function ConvertFrom-AppManifest([string]$family, [string]$title, [string]$source, [string]$signer, [xml]$xml, $states) {
+    $one = { param($query) $n = $xml.SelectSingleNode($query); if ($n) { $n.InnerText.Trim() } else { '' } }
+    foreach ($kind in 'Framework', 'ResourcePackage') { if ((& $one "/*/*[local-name()='Properties']/*[local-name()='$kind']") -eq 'true') { return } }
+    # Names such as "ms-resource:AppName" are translated by Windows. The package name is a good stand-in.
+    $readable = { param($text) $text -and $text -notlike 'ms-resource:*' -and $text -notlike '@{*' }
+    if (-not (& $readable $title)) { $title = & $one "/*/*[local-name()='Properties']/*[local-name()='DisplayName']" }
+    if (-not (& $readable $title)) { $title = $family -replace '_[^_]*$', '' }
+    $maker = $signer
+    if (-not $maker) { $maker = & $one "/*/*[local-name()='Properties']/*[local-name()='PublisherDisplayName']" }
+    if (-not (& $readable $maker)) { $maker = '' }
+    $full = [bool]$xml.SelectSingleNode("//*[local-name()='Capability' and @Name='runFullTrust']")
+    New-Entry app "app\$family" $title @{ package = $family; maker = $maker; source = $source; access = $(if ($full) { 'full, like an ordinary program' } else { 'limited' }) }
+    foreach ($t in $xml.SelectNodes("//*[local-name()='Extension' and @Category='windows.startupTask']/*[local-name()='StartupTask']")) {
+        $id = $t.GetAttribute('TaskId')
+        # 2 and 4 mean on. Without a recorded choice, the app's own default counts.
+        $on = $(if ($states.ContainsKey($id)) { 2, 4 -contains $states[$id] } else { $t.GetAttribute('Enabled') -eq 'true' })
+        if (-not $on) { continue }
+        $label = $t.GetAttribute('DisplayName')
+        New-Entry startup "app\$family\$id" $(if (& $readable $label) { $label } else { $title }) @{ package = $family; maker = $maker }
+    }
+    $menus = [ordered]@{}
+    foreach ($v in $xml.SelectNodes("//*[local-name()='Extension' and @Category='windows.fileExplorerContextMenus']//*[local-name()='Verb']")) {
+        $id = $v.GetAttribute('Clsid').Trim('{}').ToLower(); $type = $v.ParentNode.GetAttribute('Type')
+        $place = $(switch ($type) { '*' { 'files' } 'Directory' { 'directory' } 'Directory\Background' { 'folder background' } 'Drive' { 'drive' } default { "$type files" } })
+        if (-not $menus.Contains($id)) { $menus[$id] = @() }
+        if ($menus[$id] -notcontains $place) { $menus[$id] += $place }
+    }
+    foreach ($id in @($menus.Keys)) {
+        $types = @($menus[$id] | Where-Object { $_ -like '.*' })
+        if ($types.Count -gt 3) { $menus[$id] = @($menus[$id] | Where-Object { $_ -notlike '.*' }) + 'some file types' }
+        New-Entry explorer "app\$family\$id" $title @{ package = $family; maker = $maker; component = "{$id}"; where = "$(($menus[$id] | Sort-Object) -join ', ') (menu)" }
+    }
+}
+function Read-App([string]$model = $AppModel) {
+    $root = Open-Key "$model\Repository\Packages"
+    if (-not $root) { return }
+    $newest = @{}
+    foreach ($sub in Get-SubKeys $root app) {
+        $parts = $sub.name -split '_'; $dir = Get-Value $sub.key 'PackageRootFolder'
+        # Windows keeps some records of packages that are gone.
+        if ($parts.Count -ne 5 -or $dir -notmatch '^[A-Za-z]:\\' -or -not [IO.Directory]::Exists($dir)) { continue }
+        $version = $parts[1] -as [version]; $family = "$($parts[0])_$($parts[4])"
+        if ($newest[$family] -and $newest[$family].version -ge $version) { continue }
+        $title = Get-Value $sub.key 'DisplayName'
+        # Some parts of Windows have only a number as their name, but a readable folder.
+        if ($parts[0] -match '^[0-9A-Fa-f]{8}-' -and $title -match '^@|^$') { $title = (Split-Path $dir -Leaf) -replace '_[^_]*$', '' }
+        $newest[$family] = @{ version = $version; dir = $dir; title = $title }
+    }
+    foreach ($family in $newest.Keys | Sort-Object) {
+        $p = $newest[$family]; $states = @{}
+        $key = Open-Key "$model\SystemAppData\$family"
+        if ($key) { foreach ($sub in Get-SubKeys $key app) { $state = $sub.key.GetValue('State'); if ($state -is [int]) { $states[$sub.name] = $state } } }
+        $signer = ''
+        if ($p.dir.StartsWith("$env:SystemRoot\", [StringComparison]::OrdinalIgnoreCase)) { $source = 'Windows itself' }
+        else {
+            $c = Get-PackageSigner $p.dir
+            if (-not $c) { $source = 'no signature found' }
+            elseif ($c.GetNameInfo('SimpleName', $true) -match '^Microsoft Marketplace ') { $source = 'Microsoft Store' }
+            else { $source = "signed by its maker, not from the Store"; $signer = $c.GetNameInfo('SimpleName', $false) }
+        }
+        $file = Join-Path $p.dir 'AppxManifest.xml'
+        try { $xml = $(if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file) } else { '<Package/>' }); ConvertFrom-AppManifest $family $p.title $source $signer $xml $states }
+        catch { Add-Skipped app }
+    }
+}
+
 function Get-FilesOf($item) {
     $d = Get-Fields $item.detail
     foreach ($text in $d['command'], $d['library'] | Where-Object { $_ -and $_ -notlike 'component *' }) {
@@ -551,7 +636,7 @@ function Read-File($items) {
 $Readers = [ordered]@{
     startup = 'Read-Startup'; task = 'Read-Task'; service = 'Read-Service'; wmi = 'Read-Wmi'; hijack = 'Read-Hijack'
     defender = 'Read-Defender'; cert = 'Read-Cert'; hosts = 'Read-Hosts'; proxy = 'Read-Proxy'; dns = 'Read-Dns'
-    extension = 'Read-Extension'; explorer = 'Read-Explorer'; firewall = 'Read-Firewall'; path = 'Read-Path'; program = 'Read-Program'
+    extension = 'Read-Extension'; explorer = 'Read-Explorer'; firewall = 'Read-Firewall'; path = 'Read-Path'; program = 'Read-Program'; app = 'Read-App'
 }
 
 # The window sets this to a shared table so it can show what is being read.
@@ -618,7 +703,7 @@ function Test-Replaced($old, $new) {
 # Areas a snapshot says nothing about, with the reason. Version 0.4 and older could not read File Explorer add-ons.
 function Get-NotRead($snapshot) {
     foreach ($p in $snapshot.unread.PSObject.Properties) { [pscustomobject]@{ Name = $p.Name; Value = $p.Value } }
-    $known = $(if ($snapshot.PSObject.Properties['areas']) { $snapshot.areas } else { @($Areas.Keys | Where-Object { $_ -ne 'explorer' }) })
+    $known = $(if ($snapshot.PSObject.Properties['areas']) { $snapshot.areas } else { @($Areas.Keys | Where-Object { 'explorer', 'app' -notcontains $_ }) })
     foreach ($area in $Areas.Keys) {
         if ($known -notcontains $area) { [pscustomobject]@{ Name = $area; Value = 'this snapshot was made by an older version of Residue' } }
     }
@@ -628,10 +713,12 @@ function Compare-Snapshot($before, $after) {
     $unread = @(foreach ($s in $before, $after) { Get-NotRead $s | ForEach-Object Name })
     # The driver list comes from the same place as the service list.
     if ($unread -contains 'service') { $unread += 'driver' }
+    # Start-up entries and menu items of app packages are read together with the packages.
+    $noApps = $unread -contains 'app'
     $index = {
         param($snapshot)
         $h = @{}
-        foreach ($i in $snapshot.items) { if ($unread -notcontains $i.area) { $h["$($i.area)|$($i.id)"] = $i } }
+        foreach ($i in $snapshot.items) { if ($unread -notcontains $i.area -and -not ($noApps -and $i.id -like 'app\*')) { $h["$($i.area)|$($i.id)"] = $i } }
         $h
     }
     $old = & $index $before
@@ -810,6 +897,7 @@ function Get-Clues($item) {
         # Other makers rename themselves now and then, so only Windows' own names are strict.
         if ($known -and -not $known.fits -and $known.maker -eq 'Microsoft') { "It uses the name of a part of Windows, but its file is signed by $($known.signer.TrimEnd('.')), not Microsoft." }
     }
+    if ($item.area -eq 'app' -and $d['source'] -eq 'no signature found') { 'Residue found no signature in its folder, so it cannot confirm who made it.' }
     if ($item.area -eq 'task' -and $d['hidden'] -eq 'True' -and -not $windowsOwn) { 'The task is marked as hidden, so Task Scheduler does not show it by default.' }
     if ($item.area -eq 'defender' -and $item.name -match '^[A-Z]:\\?$|^[A-Z]:\\(Users|Windows|ProgramData)\\?$|\\(Temp|Downloads)\\?$|^\.?(exe|dll|ps1|bat|cmd|js|vbs)$') { 'This exception is very broad, so a lot could hide behind it.' }
     if ($d['forced'] -eq 'True') { 'It is installed by a policy, so the browser will not let you remove it. This is normal only on a work or school PC.' }
@@ -902,7 +990,7 @@ function Get-Link($item, [string]$publisher, $evidence) {
     }
     if ($publisher -and $publisher -eq $evidence.signer) { return "Its file and the installer are both signed by $($publisher.TrimEnd('.'))." }
     # Other ids are registry paths, whose own words (such as WOW6432Node) would match by accident.
-    $short = $(if ('service', 'driver' -contains $item.area) { $item.id } else { '' })
+    $short = $(if ('service', 'driver' -contains $item.area) { $item.id } elseif ($item.id -like 'app\*') { (Get-Fields $item.detail)['package'] } else { '' })
     $words = @(Get-Words "$($item.name) $short $command")
     $joined = (Get-Words "$($item.name) $command") -join ''
     foreach ($p in $evidence.phrases) {
@@ -936,7 +1024,7 @@ function Add-Explanation($change, $evidence = $null) {
         level = $level; link = $link; change = $change.change; status = $change.change; note = ''; area = $item.area; label = $about.label; name = $item.name; id = $item.id
         publisher = [string]$publisher; known = $knownText; detail = $item.detail; fields = $change.fields
         uses = @($(if ($item.PSObject.Properties['uses']) { $item.uses })); clues = $clues
-        what = $about.what; why = $about.why; undo = $about.undo; attack = $about.attack
+        what = $about.what; why = $about.why; undo = $about.undo; attack = $about.attack; mark = ''; familiar = $false
     }
 }
 
@@ -1009,7 +1097,7 @@ function New-Leftovers($before, $after, $now) {
                 if (-not $c.fields.Count) { continue }
             }
         }
-        elseif ($c.change -ne 'added' -or $notReadAfter -contains $c.item.area) { continue }
+        elseif ($c.change -ne 'added' -or $notReadAfter -contains $c.item.area -or ($notReadAfter -contains 'app' -and $c.item.id -like 'app\*')) { continue }
 
         $f = Add-Explanation $c $evidence
         $command = Get-CommandOf $c.item
@@ -1052,7 +1140,7 @@ function New-Leftovers($before, $after, $now) {
 # Everything on a normal PC is unusual to somebody, so the bar is higher here than for a change that was just made.
 
 # Signs that many honest programs show, too. One alone is worth knowing. Two together deserve a closer look.
-$MildClues = '^(The file is not signed|The task is marked as hidden|The command contains a web address|It uses \S+, a Windows tool|It is installed by a policy)'
+$MildClues = '^(The file is not signed|The task is marked as hidden|The command contains a web address|It uses \S+, a Windows tool|It is installed by a policy|Residue found no signature)'
 
 # Root certificates that come with Windows itself, by thumbprint.
 $WindowsRoots = -split '
@@ -1109,12 +1197,42 @@ function New-List([string]$area, [string]$label, [string]$status, $entries, [str
     $entries = @($entries)
     [pscustomobject]@{
         level = 'info'; link = ''; change = 'list'; status = $status; note = ''; area = $area; label = $label; name = "$($entries.Count) $(if ($entries.Count -eq 1) { 'entry' } else { 'entries' })"; id = "list $label"
-        publisher = ''; known = ''; detail = [pscustomobject]@{ entries = $entries }; fields = @(); uses = @(); clues = @(); what = $what; why = $why; undo = $undo; attack = ''
+        publisher = ''; known = ''; detail = [pscustomobject]@{ entries = $entries }; fields = @(); uses = @(); clues = @(); what = $what; why = $why; undo = $undo; attack = ''; mark = ''; familiar = $false
     }
 }
-function Get-ListLine($f) { "$($f.name)$(if ($f.known) { ": $($f.known)" })$(if ($f.publisher) { " ($($f.publisher))" })" }
+function Get-ListLine($f) { "$($f.name)$(if ($f.known) { ": $($f.known)" })$(if ($f.publisher) { " ($($f.publisher))" } elseif ($f.area -eq 'app') { $m = (Get-Fields $f.detail)['maker']; if ($m) { " ($m)" } })" }
 
-function New-Check($now, $last = $null) {
+# Things people marked as known. Each mark also covers the details and the maker, so that a changed one shows up again.
+# Without a maker's signature, the contents of the file have to stay the same, too.
+function Get-MarkKey($f) { "$($f.area)|$($f.id)" }
+function Get-Mark($f, $prints) {
+    $d = Get-Fields $f.detail
+    $parts = @(Get-MarkKey $f) + @($d.Keys | ForEach-Object { "$_=$($d[$_])" }) + "maker=$($f.publisher)"
+    if (-not $f.publisher) { $parts += @(Get-FilesOf $f | Where-Object { $_ -match '^[A-Za-z]:\\' } | ForEach-Object { $id = [IO.Path]::GetFullPath($_).ToLower(); "$id=$($prints[$id])" } | Sort-Object -Unique) }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($parts -join "`n"))) -replace '-', '' } finally { $sha.Dispose() }
+}
+function Import-Marks {
+    $marks = @{}; $file = Join-Path $Folder 'known.json'
+    if (-not (Test-Path -LiteralPath $file)) { return $marks }
+    try {
+        $saved = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+        if ($saved.format -ne 'residue-known-1') { throw 'format' }
+        foreach ($m in $saved.items) { $marks[[string]$m.key] = [pscustomobject]@{ key = [string]$m.key; mark = [string]$m.mark; name = [string]$m.name; since = [string]$m.since } }
+    } catch { throw "The list of things you marked as known could not be read: $file. Delete it to start a new one." }
+    $marks
+}
+function Export-Marks($marks) {
+    Save-Text (Join-Path $Folder 'known.json') (ConvertTo-Json ([pscustomobject]@{ format = 'residue-known-1'; items = @($marks.Values | Sort-Object key) }) -Depth 4)
+}
+function Set-Known($f, [bool]$known) {
+    $marks = Import-Marks; $key = Get-MarkKey $f
+    if ($known) { $marks[$key] = [pscustomobject]@{ key = $key; mark = $f.mark; name = $f.name; since = (Get-Date).ToString('yyyy-MM-dd') } } else { $marks.Remove($key) }
+    Export-Marks $marks
+    $f.familiar = $known; $f.note = ''
+}
+
+function New-Check($now, $last = $null, $marks = @{}) {
     $findings = New-Object System.Collections.ArrayList
     $seen = @{}; $windows = @(); $updated = @()
     $changes = @(if ($last) { Compare-Snapshot $last $now })
@@ -1128,7 +1246,7 @@ function New-Check($now, $last = $null) {
         $f.status = @{ added = 'new since the last check'; changed = 'changed since the last check'; removed = 'gone since the last check' }[$c.change]
         # Updates change a lot. Verified ones without any warning sign are counted, not listed one by one.
         if ($f.level -eq 'info' -and $c.change -ne 'removed') {
-            if ($f.publisher -match '^Microsoft Windows( Publisher)?$' -or (Test-UsualSetting $c.item) -or (Test-WindowsTask $c.item)) { $windows += Get-ListLine $f; continue }
+            if ($f.publisher -match '^Microsoft Windows( Publisher)?$' -or (Test-UsualSetting $c.item) -or (Test-WindowsTask $c.item) -or ($f.area -eq 'app' -and $f.detail.source -eq 'Windows itself')) { $windows += Get-ListLine $f; continue }
             if ($f.area -eq 'file' -and $f.publisher) { $updated += Get-ListLine $f; continue }
         }
         [void]$findings.Add($f)
@@ -1152,6 +1270,13 @@ function New-Check($now, $last = $null) {
     } else {
         foreach ($f in $oddRoots) { $f.clues = @("Microsoft's list of trusted certificates does not include it."); [void]$findings.Add($f) }
     }
+    $prints = @{}
+    foreach ($i in $now.items) { if ($i.area -eq 'file') { $prints[$i.id] = $i.detail.fingerprint } }
+    foreach ($f in $findings) {
+        if ($f.level -eq 'info' -or 'list', 'removed' -contains $f.change) { continue }
+        $f.mark = Get-Mark $f $prints; $m = $marks[(Get-MarkKey $f)]
+        if ($m) { if ($m.mark -eq $f.mark) { $f.familiar = $true } else { $f.note = 'You marked this as known, but it has changed since then.' } }
+    }
     $levels = @($LevelNames.Keys); $areaOrder = @($Areas.Keys)
     $sorted = @($findings | Sort-Object { $levels.IndexOf($_.level) }, { $areaOrder.IndexOf($_.area) }, name)
     $since = 'since the last check'
@@ -1168,7 +1293,7 @@ function New-Check($now, $last = $null) {
 }
 
 function Get-CheckIntro($result) {
-    $high = @($result.findings | Where-Object level -eq 'high').Count
+    $high = @($result.findings | Where-Object { $_.level -eq 'high' -and -not $_.familiar }).Count
     $text = $(if ($high) { "$high $(if ($high -eq 1) { 'thing deserves' } else { 'things deserve' }) a closer look. Unusual doesn't mean bad: read the reasons, and look up names you don't recognise before you act." }
         else { "Nothing here deserves a closer look by Residue's rules. That isn't proof that this PC is clean." })
     "$text $(if ($result.before) { "Compared with the last check on $($result.before)." } else { 'This was the first check. The next one will also show what is new.' })"
@@ -1180,11 +1305,13 @@ function Get-CheckIntro($result) {
 # So do new drivers: many programs bring one made by somebody else, and drivers control the whole PC.
 function Test-KeepInPlace($f) { $f.level -eq 'high' -or ($f.area -eq 'driver' -and $f.change -eq 'added') }
 function Get-CheckGroups($result) {
-    $all = @($result.findings); $new = { $_.status -like '*since the last check' }
+    $all = @($result.findings | Where-Object { -not $_.familiar }); $new = { $_.status -like '*since the last check' }
     $groups = @(
         @{ key = 'high'; title = $LevelNames.high; about = ''; findings = @($all | Where-Object { $_.level -eq 'high' }) }
         @{ key = 'new'; title = 'Since the last check'; about = ''; findings = @($all | Where-Object { $_.level -ne 'high' } | Where-Object $new) }
         @{ key = 'notice'; title = $LevelNames.notice; about = 'Many honest programs look like this, too. Check that you recognise the names.'; findings = @($all | Where-Object { $_.level -eq 'notice' -and $_.status -eq 'on this PC' }) }
+        @{ key = 'known'; title = 'You know these'; findings = @($result.findings | Where-Object familiar)
+            about = 'You marked these as known. If the details or the maker change, or the contents of an unsigned file, Residue points them out again.' }
         @{ key = 'other'; title = 'Everything else'; about = "Residue noticed nothing unusual here. That doesn't make all of it harmless. Open a line to see the names."; findings = @($all | Where-Object { $_.level -eq 'info' -and $_.status -eq 'on this PC' }) }
     )
     foreach ($g in $groups) { if ($g.findings.Count) { [pscustomobject]$g } }
@@ -1225,7 +1352,7 @@ function Write-Result($result) {
     if ($result.mode -eq 'check') { Write-Clean (Get-CheckIntro $result) White }
     foreach ($w in $result.warnings) { Write-Clean "Note: $w" Yellow }
     if (-not $result.findings.Count) { Write-Clean (Get-NothingText $result) Green; return }
-    $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray'; other = 'DarkGray'; new = 'Cyan' }
+    $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray'; other = 'DarkGray'; new = 'Cyan'; known = 'DarkGray' }
     foreach ($group in Get-Groups $result) {
         Write-Host ''
         Write-Clean "$($group.title.ToUpper()) ($($group.findings.Count))" $colors[$group.key]
@@ -1286,7 +1413,7 @@ function ConvertTo-Report($result) {
 @media(prefers-color-scheme:dark){:root{--page:#1a1c18;--panel:#252822;--ink:#ebece5;--quiet:#a9ae9f;--line:#41453b;--high:#ff9a8f;--notice:#f0bd5c;--info:#a3bccb;--link:#8cc4ee}}
 *{box-sizing:border-box}body{margin:0 auto;max-width:56rem;padding:2rem 1.25rem 4rem;background:var(--page);color:var(--ink);font:1rem/1.55 "Segoe UI",system-ui,sans-serif}
 h1{font-size:2rem;margin:0 0 .25rem}h2{font-size:1.35rem;margin:2.25rem 0 .75rem;color:var(--c)}h2 small{font-weight:400}p{margin:0 0 .75rem;max-width:44rem}
-.high{--c:var(--high)}.notice{--c:var(--notice)}.info,.other,.new{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
+.high{--c:var(--high)}.notice{--c:var(--notice)}.info,.other,.new,.known{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
 details{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:.5rem}summary{cursor:pointer;padding:.7rem 1rem;overflow-wrap:anywhere}
 summary strong,summary .by{display:block}summary strong{font-size:1.08rem}details>div{padding:.75rem 1rem;border-top:1px solid var(--line)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--page);padding:.75rem;margin:0 0 .75rem;border-radius:4px;font:.875rem/1.5 Consolas,monospace}
@@ -1300,6 +1427,47 @@ $($sections -join "`n")
 <p class="quiet">Residue $ResidueVersion. This file stays on your PC. It can contain your user name and program names, so don't post it. Make a copy for sharing instead: use the button in Residue App, or .\residue.cmd share</p>
 </body></html>
 "@
+}
+
+# ---------------------------------------------------------------- Helping people act
+
+# Where Windows shows each kind of thing. Residue only opens the place. The person decides what to do there.
+$Places = @{
+    startup = 'Open Startup apps', 'ms-settings:startupapps'; task = 'Open Task Scheduler', 'taskschd.msc'; service = 'Open Services', 'services.msc'
+    explorer = 'Open installed apps', 'ms-settings:appsfeatures'; program = 'Open installed apps', 'ms-settings:appsfeatures'; app = 'Open installed apps', 'ms-settings:appsfeatures'
+    defender = 'Open Windows Security', 'windowsdefender://threatsettings'; firewall = 'Open firewall rules', 'wf.msc'
+    proxy = 'Open proxy settings', 'ms-settings:network-proxy'; dns = 'Open network settings', 'ms-settings:network-status'
+}
+function Get-Search($f) {
+    if ('startup', 'task', 'service', 'driver', 'explorer', 'file', 'wmi', 'hijack', 'cert', 'extension', 'program', 'app' -notcontains $f.area) { return '' }
+    $text = @(($f.name -split '\\')[-1])
+    $command = Get-CommandOf $f
+    if ($command -and $f.area -ne 'file') { $file = ((Get-ProgramPath $command) -split '[\\/]')[-1]; if ($file -and $file -notmatch $Runners -and $file -ne 'svchost.exe') { $text += $file } }
+    # Private details and random numbers must not reach a search engine, and would not help there.
+    $text = ($text | Select-Object -Unique) -join ' '
+    $text = (Hide-Private $text @(Get-PrivateNames $text)) -replace '\[[^\]]*\]', ' ' -replace '\{?[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}?', ' ' -replace 'S-1-[\d-]+', ' ' -replace '[^\p{L}\p{N} ._+&()-]', ' '
+    $text = ($text -replace '\s+', ' ').Trim()
+    if ($text.Length -gt 100) { $text = $text.Substring(0, 100).Trim() }
+    if ($text -match '[\p{L}]{2}') { "$text Windows" } else { '' }
+}
+function Get-Actions($f) {
+    $new = { param($label, $tip, $file, $arguments = '') [pscustomobject]@{ label = $label; tip = $tip; file = $file; arguments = $arguments } }
+    if ($f.change -ne 'removed') {
+        if ($Places.ContainsKey($f.area)) { & $new $Places[$f.area][0] 'Opens the place in Windows where you can change this' $Places[$f.area][1] }
+        elseif ($f.area -eq 'cert' -and $f.change -ne 'list') { & $new 'Open certificates' 'Opens the list of certificates in Windows' $(if ((Get-Fields $f.detail)['store'] -eq 'CurrentUser') { 'certmgr.msc' } else { 'certlm.msc' }) }
+        elseif ($f.area -eq 'path') { & $new 'Open environment variables' 'Opens the place in Windows where you can change this' 'rundll32.exe' 'sysdm.cpl,EditEnvironmentVariables' }
+    }
+    if ($f.change -eq 'list') { return }
+    $paths = @(if ($f.area -eq 'hosts') { "$env:SystemRoot\System32\drivers\etc\hosts" } elseif ($f.area -eq 'folder') { $f.name } else { Get-FilesOf $f })
+    # Only paths on a drive: looking at a network path could already tell another computer who you are.
+    $paths = @($paths | Where-Object { $_ -match '^[A-Za-z]:\\[^"]+$' -and $_ -notmatch '\\WindowsApps\\' -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    if ($paths.Count) {
+        # For a script, the script matters more than the Windows tool that runs it.
+        $path = $(if (($paths[0] -split '\\')[-1] -match $Runners) { $paths[-1] } else { $paths[0] })
+        & $new $(if ($f.area -eq 'folder') { 'Show folder' } else { 'Show file' }) "Shows it in File Explorer: $path" 'explorer.exe' "/select,`"$path`""
+    }
+    $search = Get-Search $f
+    if ($search) { & $new 'Look it up online' "Opens your browser and searches DuckDuckGo for: $search" "https://duckduckgo.com/?q=$([Uri]::EscapeDataString($search))" }
 }
 
 # ---------------------------------------------------------------- A copy for sharing
@@ -1507,10 +1675,41 @@ function Get-Check {
     Write-Step 'Checking this PC. This can take a minute or two.'
     # Goes through JSON so that both snapshots have the same form.
     $json = ConvertTo-Json (New-Snapshot) -Depth 6 -Compress
-    $result = New-Check ($json | ConvertFrom-Json) $last
+    $marks = @{}; $trouble = ''
+    try { $marks = Import-Marks } catch { $trouble = $_.Exception.Message }
+    $result = New-Check ($json | ConvertFrom-Json) $last $marks
+    if ($trouble) { $result.warnings = @($trouble) + $result.warnings }
     if ($problem) { $result.warnings = @($problem) + $result.warnings }
     Save-Text $file $json
     $result
+}
+
+function Select-ByName($things, [string]$text, [string]$nothing) {
+    $match = @($things | Where-Object { $_.name.IndexOf($text, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if (-not $match.Count) { throw $nothing }
+    $exact = @($match | Where-Object { $_.name -eq $text })
+    if ($exact.Count) { return $exact }
+    if ($match.Count -gt 1) { throw "Several names match: $(($match | ForEach-Object { $_.name -replace '\p{C}', '?' }) -join ', '). Use a whole name in quotes." }
+    $match
+}
+function Invoke-Know([bool]$known) {
+    $marks = Import-Marks
+    if (-not $First) {
+        if (-not $marks.Count) { Write-Host 'You have not marked anything as known.' }
+        foreach ($m in $marks.Values | Sort-Object name) { Write-Clean "  $($m.name) (since $($m.since))" White }
+        return
+    }
+    if (-not $known) {
+        foreach ($m in @(Select-ByName @($marks.Values) $First "Nothing you marked as known has `"$First`" in its name.")) { $marks.Remove($m.key); Write-Clean "Later checks point this out again: $($m.name)" Green }
+        Export-Marks $marks; return
+    }
+    $file = Join-Path $Folder 'last-check.json'
+    if (-not (Test-Path -LiteralPath $file)) { throw 'Run .\residue.cmd check first.' }
+    # Only the entries with that name are looked at again, which takes a moment instead of a minute.
+    $last = Import-Snapshot $file
+    $last.items = @($last.items | Where-Object { $_.area -eq 'file' -or $_.name.IndexOf($First, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    $found = @((New-Check $last $null $marks).findings | Where-Object { $_.mark })
+    foreach ($f in @(Select-ByName $found $First "The last check pointed out nothing with `"$First`" in its name.")) { Set-Known $f $true; Write-Clean "Marked as known: $($f.name). Later checks list it under `"You know these`"." Green }
 }
 
 function Invoke-Leftovers {
@@ -1556,6 +1755,8 @@ function Invoke-Residue {
             Write-Host ''
             Write-Host '  .\residue.cmd check         look at this PC now, and at what is new since the last check'
             Write-Host ''
+            Write-Host '  .\residue.cmd know NAME     stop pointing out something you recognise ("forget NAME" undoes it)'
+            Write-Host ''
             Write-Host '  Watch an install step by step:'
             Write-Host '  .\residue.cmd before        take a snapshot, then install your program'
             Write-Host '  .\residue.cmd after         compare, and open the report'
@@ -1578,6 +1779,8 @@ function Invoke-Residue {
             Publish-Result (Get-Comparison)
         }
         'check' { Publish-Result (Get-Check) 'check-report.html' }
+        'know' { Invoke-Know $true }
+        'forget' { Invoke-Know $false }
         'leftovers' { Invoke-Leftovers }
         'share' { Invoke-Share }
         'compare' {

@@ -4,7 +4,7 @@
 
 Installers do more than copy files. They can add startup programs, background services, scheduled tasks, firewall openings, browser extensions, even antivirus exceptions. Residue takes a snapshot before and after, then explains every difference: what it is, why it matters and how to undo it.
 
-Residue only reads your system. It never changes, removes or uploads anything. The only thing it starts is the installer you choose.
+Residue only reads your system. It never changes, removes or uploads anything. It starts only the installer you choose, and opens a Windows page, folder or web search only when you press its button.
 
 ## Use it
 
@@ -19,6 +19,8 @@ Open **Residue App** in the extracted folder and choose an installer. Residue do
 Windows may warn you, because Residue comes from the internet and isn't digitally signed. Both the window and the tool behind it are scripts you can read before you open them.
 
 **Nothing to install?** Choose **Check my PC**. Residue explains what starts by itself or weakens protection right now, with anything unusual at the top. The next check also shows what is new since the last one.
+
+Open a result to act on it. Buttons take you to the right page in Windows, show the file in its folder, or look the name up online. That last one opens your browser and searches DuckDuckGo; hold the mouse over it to see the exact words first. If you recognise something, choose **I know this one**, and later checks stop pointing it out.
 
 ### With commands
 
@@ -51,6 +53,8 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 ```
 
 It takes a minute or two. "Look closely" is for strong warning signs, such as a program that runs from a temporary folder, or several mild ones together. "Worth knowing" is for a single mild sign that many honest programs show, too, such as a missing signature. Everything else is counted, and the report has all the names. Residue verifies the parts of Windows by their signature, not by their name.
+
+If you recognise something, mark it with `.\residue.cmd know NAME`. Later checks list it under "You know these". Residue points it out again if its details or maker change, or the contents of a file that nobody signed. `.\residue.cmd know` lists your marks, and `.\residue.cmd forget NAME` removes one.
 
 An empty "Look closely" list isn't proof that a PC is clean.
 
@@ -85,6 +89,7 @@ You get a text file you can paste into a forum or an [issue](https://github.com/
 | Network | Hosts file, proxy, DNS servers |
 | File Explorer | Right-click menu items, Properties pages, drag-and-drop and icon add-ons |
 | Browsers | Chrome, Edge, Brave and Firefox extensions, and extensions forced by policy |
+| App packages | Microsoft Store and similar apps, what they start when you sign in, and the menu items they add, including the newer Windows 11 ones |
 | The rest | PATH folders, installed programs |
 
 ## For experienced users
@@ -104,7 +109,7 @@ You get a text file you can paste into a forum or an [issue](https://github.com/
 
 - **It doesn't decide what is malware.** "Look closely" means unusual, not bad. "Usually harmless" isn't a guarantee.
 - **It isn't a safe way to run something you distrust.** The program really runs. Use a virtual machine for that.
-- **It doesn't track ordinary files.** It checks the files that run by themselves, not everything on the disk. Some newer apps add right-click menu items to Windows 11 through an app package. Those aren't covered yet.
+- **It doesn't track ordinary files.** It checks the files that run by themselves, not everything on the disk.
 - **It doesn't find every leftover.** Settings in the registry and personal folders such as AppData aren't tracked.
 - **Malware with administrator rights can hide** from any tool that runs on the same PC.
 - **A link is a clue, not proof.** Names can be faked, and an honest program may use a name Residue doesn't recognise.

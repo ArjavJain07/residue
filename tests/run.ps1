@@ -445,6 +445,67 @@ try {
         $r = New-Check (Snap @(1..30 | ForEach-Object { & $cert 'LocalMachine' $_ }))
         Same @($r.findings).Count 1; Same $r.findings[0].name '30 entries'; Same $r.findings[0].level 'high'
     }
+    $odd = { param($print, $command = 'C:\n\odd.exe') Snap @((New-Entry service 'Odd' 'Odd' @{ command = $command }), (New-Entry file 'c:\n\odd.exe' 'odd.exe' @{ command = 'c:\n\odd.exe'; fingerprint = $print })) }
+    Test 'known: a marked thing stays quiet until its file, maker or command changes' {
+        $Folder = "$temp\known"; $script:Signers['C:\n\odd.exe'] = [pscustomobject]@{ state = 'none'; name = '' }; $script:Signers['C:\n\two.exe'] = $script:Signers['C:\n\odd.exe']
+        $r = New-Check (& $odd 'one'); Same (@(Get-Groups $r) | ForEach-Object key) 'notice'
+        Set-Known $r.findings[0] $true
+        $groups = @(Get-Groups (New-Check (& $odd 'one') $null (Import-Marks))); Same ($groups | ForEach-Object key) 'known'; Same $groups[0].findings.Count 1
+        foreach ($changed in (& $odd 'two'), (& $odd 'one' 'C:\n\two.exe')) { $r = New-Check $changed $null (Import-Marks); Same $r.findings[0].familiar 'False'; True ($r.findings[0].note -match 'changed since') }
+        # With a signature, an update by the same maker is fine. Another maker is not.
+        $mark = { param($by, $print) $f = (New-Check (& $odd $print)).findings[0]; $f.publisher = $by; Get-Mark $f @{ 'c:\n\odd.exe' = $print } }
+        Same (& $mark 'Contoso' 'one') (& $mark 'Contoso' 'two'); True ((& $mark 'Contoso' 'one') -ne (& $mark 'Fabrikam' 'one'))
+        Set-Known $r.findings[0] $false; Same (Import-Marks).Count 0
+    }
+    Test 'known: a risky thing leaves the headline but not the result' {
+        $r = New-Check (Snap @((New-Entry startup 'x' 'x' @{ command = 'C:\Users\Public\x.exe' }))); True ((Get-CheckIntro $r) -match '^1 thing')
+        $f = $r.findings[0]; $r = New-Check (Snap @((New-Entry startup 'x' 'x' @{ command = 'C:\Users\Public\x.exe' }))) $null @{ 'startup|x' = [pscustomobject]@{ mark = $f.mark } }
+        True ((Get-CheckIntro $r) -match '^Nothing here'); True ((ConvertTo-Report $r) -match 'You know these'); True ((ConvertTo-ShareText $r) -match 'temporary or shared folder')
+    }
+    Test 'known: the commands mark, list and forget by name' {
+        $dir = "$temp\knowcmd"; [void][IO.Directory]::CreateDirectory($dir)
+        $items = foreach ($n in 'Alpha One', 'Alpha Two') { New-Entry startup $n $n @{ command = "C:\Users\Public\$($n -replace ' ').exe" } }
+        [IO.File]::WriteAllText("$dir\last-check.json", (ConvertTo-Json (Snap $items) -Depth 6))
+        $run = { try { & $tool @args -Folder $dir 6>&1 | Out-String } catch { $_.Exception.Message } }
+        True ((& $run know) -match 'not marked anything'); True ((& $run know nothing) -match 'pointed out nothing'); True ((& $run know alpha) -match 'Several names match')
+        True ((& $run know two) -match 'Marked as known: Alpha Two'); True ((& $run know) -match 'Alpha Two \(since'); True ((& $run forget two) -match 'again: Alpha Two'); True ((& $run know) -match 'not marked anything')
+        [IO.File]::WriteAllText("$dir\known.json", '{broken'); True ((& $run know two) -match 'Delete it to start a new one')
+    }
+    Test 'actions: each finding offers fitting places, and only real local files' {
+        $of = { param($area, $id, $name, $detail, $change = 'added') Get-Actions (Add-Explanation ([pscustomobject]@{ change = $change; fields = @(); item = New-Entry $area $id $name $detail })) }
+        Same ((& $of service 'n' 'Odd' @{ command = $notepad }) | ForEach-Object label) 'Open Services Show file Look it up online'
+        Same (& $of service 'n' 'Odd' @{ command = $notepad })[1].arguments "/select,`"$notepad`""
+        Same ((& $of startup 'n' 'Odd' @{ command = '\\server\share\a.exe' }) | ForEach-Object label) 'Open Startup apps Look it up online'
+        Same ((& $of defender 'Path\C:\secret' 'C:\secret' @{ kind = 'path' }) | ForEach-Object label) 'Open Windows Security'
+        Same ((& $of startup 'n' 'Odd' @{ command = $notepad } 'removed') | ForEach-Object label) 'Show file Look it up online'
+        Same (& $of task 't' 't' @{ command = "powershell -File $PSScriptRoot\run.ps1" })[1].arguments "/select,`"$PSScriptRoot\run.ps1`""
+        foreach ($area in $Areas.Keys) { [void]@(& $of $area 'x' 'x' @{ command = 'x' }) }
+    }
+    Test 'actions: a search holds no private details, random ids or web syntax' {
+        $q = { param($name) Get-Search ([pscustomobject]@{ area = 'task'; name = $name; detail = [pscustomobject]@{} }) }
+        Same (& $q 'Vendor\Update {8AA56631-6070-4A5B-9C3D-0123456789AB} S-1-5-21-1-2-3-1001') 'Update Windows'
+        Same (& $q 'ab & cd?x=1#"y"') 'ab & cd x 1 y Windows'; Same (& $q '{8AA56631-6070-4A5B-9C3D-0123456789AB}') ''
+        if ($env:USERNAME.Length -ge 3 -and $CommonNames -notcontains $env:USERNAME) { Same (& $q "Sync $env:USERNAME") 'Sync Windows' }
+    }
+    $manifest = '<Package xmlns="p" xmlns:u="u"><Properties><DisplayName>ms-resource:Name</DisplayName><PublisherDisplayName>Contoso</PublisherDisplayName>{0}</Properties><Extensions>' +
+        '<u:Extension Category="windows.startupTask"><u:StartupTask TaskId="On" Enabled="false" DisplayName="Contoso Helper" /></u:Extension><u:Extension Category="windows.startupTask"><u:StartupTask TaskId="Off" Enabled="true" DisplayName="x" /></u:Extension>' +
+        '<u:Extension Category="windows.startupTask"><u:StartupTask TaskId="Default" Enabled="true" DisplayName="ms-resource:y" /></u:Extension><u:Extension Category="windows.fileExplorerContextMenus"><u:M><u:ItemType Type="*"><u:Verb Id="a" Clsid="AB" /></u:ItemType><u:ItemType Type="Directory"><u:Verb Id="b" Clsid="{ab}" /></u:ItemType></u:M></u:Extension></Extensions>' +
+        '<Capabilities><u:Capability Name="runFullTrust" /></Capabilities></Package>'
+    Test 'apps: finds what a package starts and adds to menus' {
+        $items = @(ConvertFrom-AppManifest 'Contoso.Tool_abc' '' 'Microsoft Store' '' ($manifest.Replace('{0}', '')) @{ On = 2; Off = 1 })
+        Same (($items | ForEach-Object { "$($_.area):$($_.name)" }) -join '|') 'app:Contoso.Tool|startup:Contoso Helper|startup:Contoso.Tool|explorer:Contoso.Tool'
+        Same $items[3].detail.where 'directory, files (menu)'; Same $items[0].detail.maker 'Contoso'; True ($items[0].detail.access -like 'full*')
+        Same @(ConvertFrom-AppManifest 'F_abc' '' '' '' ($manifest.Replace('{0}', '<Framework>true</Framework>')) @{}).Count 0
+    }
+    Test 'apps: an older snapshot without them does not make everything look new' {
+        $items = @(ConvertFrom-AppManifest 'Contoso.Tool_abc' '' 'Microsoft Store' '' ($manifest.Replace('{0}', '')) @{})
+        $old = Snap @(); $old.areas = @($old.areas | Where-Object { $_ -ne 'app' })
+        $r = New-Result $old (Snap $items); Same $r.findings.Count 0; True ($r.warnings -match 'App package')
+        Same @((New-Result (Snap @()) (Snap $items)).findings).Count 4
+    }
+    Test 'apps: a missing signature is worth knowing, a normal one is counted' {
+        Same (& $level (New-Entry app 'app\a' 'a' @{ source = 'no signature found'; maker = '' })) 'notice'; Same (& $level (New-Entry app 'app\a' 'a' @{ source = 'Microsoft Store'; maker = 'A' })) ''
+    }
     Test 'check: shows what is new since the last one, once' {
         $a = New-Entry startup 'a' 'Old' @{ command = $notepad }; $b = New-Entry startup 'b' 'Fresh' @{ command = $notepad }; $c = New-Entry program 'c' 'Gone' @{ version = '1' }
         $b.detail.command = 'C:\x\fresh.exe'; $r = New-Check (Snap @($a, $b)) (Snap @($a, $c))
@@ -495,7 +556,7 @@ try {
     Test 'start: the documented command works with the default Windows script setting' {
         # Without ".cmd", PowerShell picks residue.ps1, which Windows blocks for most people.
         foreach ($file in 'README.md', 'residue.ps1') {
-            True (-not ([IO.File]::ReadAllText("$PSScriptRoot\..\$file") -match '\.\\residue (watch|before|after|leftovers|show|compare)')) "$file leaves out .cmd"
+            True (-not ([IO.File]::ReadAllText("$PSScriptRoot\..\$file") -match '\.\\residue (watch|check|know|forget|before|after|leftovers|share|show|compare)')) "$file leaves out .cmd"
         }
         $root = (Resolve-Path "$PSScriptRoot\..").Path.Replace("'", "''")
         $out = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Restricted -Command "Set-Location -LiteralPath '$root'; .\residue.cmd help" | Out-String
