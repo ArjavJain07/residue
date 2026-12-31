@@ -20,20 +20,9 @@ Install your program. Then run:
 .\residue after
 ```
 
-A report opens in your browser. `docs/example-report.html` shows one made from invented data. In short, it looks like this:
+A report opens in your browser. This one is [made from invented data](docs/example-report.html):
 
-```
-LOOK CLOSELY (2)
-  Scheduled task, added: VideoConverter\Sync
-      ! It runs from a temporary or shared folder, where installed programs do not normally live.
-      ! It uses powershell.exe, a Windows tool that can run other code. What matters is the rest of the command.
-      ! The task is marked as hidden, so Task Scheduler does not show it by default.
-  Antivirus exception, added: C:\Users\Public
-
-WORTH KNOWING (3)
-  Starts when you sign in, added: VideoConverterTray
-      signed by Microsoft Windows
-```
+![Example report. Under "Look closely": a hidden scheduled task that runs a PowerShell script from a shared folder, and an antivirus exception for C:\\Users\\Public. Each has an explanation and steps to undo it. Under "Worth knowing": a startup program, a changed service and a firewall opening.](docs/example-report.png)
 
 To see everything, run both steps as administrator. Without it, Residue can't read antivirus exceptions and tells you so.
 

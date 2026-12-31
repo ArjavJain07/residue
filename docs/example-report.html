@@ -38,10 +38,9 @@ triggers: Logon</pre>
 </section>
 <section class="notice"><h2>Worth knowing <small>3</small></h2>
 <details><summary><span class="kind">Starts when you sign in, added</span><strong>VideoConverterTray</strong>
-<span class="by">Signed by Microsoft Windows</span>
 </summary><div>
 <p>This program runs by itself every time you sign in to Windows. Many normal apps do this. Malware does it too, because it brings the malware back after a restart.</p>
-<pre>command: C:\Windows\System32\notepad.exe
+<pre>command: C:\Program Files\VideoConverter\tray.exe
 where: HKCU\Software\Microsoft\Windows\CurrentVersion\Run</pre>
 <p><b>If you don't want it:</b> Open Task Manager, choose Startup apps, select it and choose Disable.</p>
 <p class="ref">When attackers use this place, MITRE ATT&amp;CK calls it <a href="https://attack.mitre.org/techniques/T1547/001/" rel="noreferrer">T1547.001</a>.</p>
