@@ -96,7 +96,7 @@ $Xaml = @'
     </StackPanel>
     <DockPanel x:Name="ResultPage" Visibility="Collapsed">
       <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="40,14"><DockPanel MaxWidth="760" LastChildFill="False">
-        <Button x:Name="BackButton" Content="Back to start"/><Button x:Name="ReportButton" DockPanel.Dock="Right" Content="Open full report"/></DockPanel></Border>
+        <Button x:Name="BackButton" Content="Back to start"/><Button x:Name="ReportButton" DockPanel.Dock="Right" Content="Open full report"/><Button x:Name="ShareButton" DockPanel.Dock="Right" Content="Make a copy to share" Margin="0,0,8,0" HorizontalAlignment="Right"/></DockPanel></Border>
       <ScrollViewer x:Name="ResultScroll" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="ResultList" Margin="40,24" MaxWidth="760"/></ScrollViewer>
     </DockPanel>
   </Grid>
@@ -311,7 +311,7 @@ function New-Card($f, $program, [string]$group) {
 }
 
 function Show-Result($result, [string]$report) {
-    $script:Report = $report
+    $script:Report = $report; $script:Result = $result
     $list = $script:Ui.ResultList; $list.Children.Clear()
     $add = { param($x) [void]$list.Children.Add($x) }
     $left = $result.mode -eq 'leftovers'
@@ -361,7 +361,7 @@ function New-Window {
     Set-Theme $(if ($light -eq 0) { 'dark' } else { 'light' })
     $script:Window.Icon = New-Icon
 
-    $script:Job = $null; $script:Process = $null; $script:Report = ''
+    $script:Job = $null; $script:Process = $null; $script:Report = ''; $script:Result = $null; $script:Copy = ''; $script:Quiet = $false
     $script:Shared = [hashtable]::Synchronized(@{ text = ''; done = 0; total = 0 })
     $script:Runspace = [RunspaceFactory]::CreateRunspace(); $script:Runspace.Open()
     $setup = [PowerShell]::Create(); $setup.Runspace = $script:Runspace
@@ -389,6 +389,8 @@ function New-Window {
     $ui.DoneButton.Add_Click({ Complete-Wait })
     $ui.MessageButton.Add_Click({ Show-Home }); $ui.BackButton.Add_Click({ Show-Home })
     $ui.ReportButton.Add_Click({ Invoke-Item -LiteralPath $script:Report })
+    # Opens the copy as text, so that people read it before they post it.
+    $ui.ShareButton.Add_Click({ $script:Copy = Save-Share $script:Result ([IO.Path]::GetFileNameWithoutExtension($script:Report) -replace '-report$', ''); if (-not $script:Quiet) { Invoke-Item -LiteralPath $script:Copy } })
     $script:Window.Add_DragOver({ param($s, $e) $e.Effects = $(if ($script:Page -eq 'HomePage' -and $e.Data.GetDataPresent('FileDrop')) { 'Copy' } else { 'None' }); $e.Handled = $true })
     $script:Window.Add_Drop({ param($s, $e) if ($script:Page -eq 'HomePage' -and $e.Data.GetDataPresent('FileDrop')) { Select-Installer @($e.Data.GetData('FileDrop'))[0] } })
     $script:Window.Add_Closed({ $script:Timer.Stop() })

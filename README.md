@@ -52,6 +52,16 @@ Uninstallers often leave things behind. If Residue watched the install, it can s
 
 Use part of the installer's file name. Restart first, because some things are removed only then. Residue lists what the install changed that is still so, linked entries that appeared later, and the program's folder if it can tell where that is. It explains how to remove each one but never removes anything itself.
 
+### Ask for help with a result
+
+Don't post the full report. It can contain your user name and folder names. Choose **Make a copy to share** in the window, or run this with part of the installer's file name:
+
+```powershell
+.\residue.cmd share setup
+```
+
+You get a text file you can paste into a forum or an [issue](https://github.com/ArjavJain07/residue/issues). User names, the PC name, account numbers, email addresses and personal folder names are replaced. Program names, network addresses and everything else a helper needs stay. **Read it before you post it,** because Residue can't recognise every private detail.
+
 ## What it checks
 
 | Place | Examples |
@@ -72,6 +82,7 @@ Use part of the installer's file name. Restart first, because some things are re
 - `.\residue.cmd show` lists the current state without comparing.
 - `.\residue.cmd watch setup.exe "/S" -Json` passes options to the installer and doesn't wait for a key press. It waits only for the installer's own process, not for others it may leave running.
 - `-Deep` fingerprints whole files. The default looks at size, date, and the first and last 64 KB, which is much faster but can miss a careful forgery.
+- `-Share` with `watch`, `after`, `leftovers` or `compare` also makes the copy for sharing.
 - `-Name` keeps several baselines apart, and `-Folder` stores them elsewhere, for example outside a test virtual machine.
 - Findings carry MITRE ATT&CK technique IDs, and new or changed programs are checked for a valid signature.
 - All the work happens in one readable script, [residue.ps1](residue.ps1), for Windows PowerShell 5.1 and PowerShell 7. The window is [app.ps1](app.ps1).
@@ -89,7 +100,7 @@ For a deeper look at one moment in time, use Microsoft's [Autoruns](https://lear
 
 ## Privacy
 
-Snapshots and reports stay in the `snapshots` folder. They can contain your user name and the programs you use, so read them before sharing.
+Snapshots and reports stay in the `snapshots` folder. They can contain your user name and the programs you use, so don't post them. [Make a copy to share](#ask-for-help-with-a-result) instead.
 
 ## Contribute
 

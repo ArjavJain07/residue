@@ -77,6 +77,8 @@ try {
         Press $script:Ui.DoneButton; Same $script:Page 'WaitPage'; Same $script:Ui.DoneButton.Content 'Compare anyway'
         Press $script:Ui.DoneButton; Wait-Page ResultPage
         True (Test-Path -LiteralPath $script:Report) 'no report'
+        $script:Quiet = $true; Press $script:Ui.ShareButton
+        True ($script:Copy -like '*-share.txt' -and $script:Copy -notlike '*report*' -and [IO.File]::ReadAllText($script:Copy) -match 'copy for sharing') 'no copy for sharing'
         if ($Live) { True ((Get-AllText $script:Ui.ResultList) -contains 'ResidueApp') 'change not shown' }
     }
     Test 'app: lists the install and opens it again' {

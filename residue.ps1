@@ -6,6 +6,7 @@
     residue before        Take a snapshot before you install something.
     residue after         Take another one, compare them and open a report.
     residue leftovers     After uninstalling a program, show what it left behind.
+    residue share         Make a text copy of a saved result with private details replaced.
     residue show          List everything that starts by itself or weakens protection right now.
     residue compare A B   Compare two snapshot files.
 
@@ -21,6 +22,8 @@
     Save the report without opening it.
 .PARAMETER NoPrompt
     With watch: compare as soon as the installer's own process ends, without asking. -Json does the same.
+.PARAMETER Share
+    With watch, after, leftovers and compare: also make the copy for sharing.
 .PARAMETER Deep
     Fingerprint whole files instead of their size, date, start and end. Slower, but harder to fool.
 .PARAMETER Force
@@ -28,7 +31,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][ValidateSet('watch', 'before', 'after', 'leftovers', 'show', 'compare', 'help')][string]$Command = 'help',
+    [Parameter(Position = 0)][ValidateSet('watch', 'before', 'after', 'leftovers', 'share', 'show', 'compare', 'help')][string]$Command = 'help',
     [Parameter(Position = 1)][string]$First,
     [Parameter(Position = 2)][string]$Second,
     [ValidatePattern('^[A-Za-z0-9_-]{1,40}$')][string]$Name = 'default',
@@ -36,12 +39,13 @@ param(
     [switch]$Json,
     [switch]$NoOpen,
     [switch]$NoPrompt,
+    [switch]$Share,
     [switch]$Deep,
     [switch]$Force
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.8.0'
+$ResidueVersion = '0.9.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -227,8 +231,11 @@ function Read-Service {
             $detail = @{ command = Get-Value $key 'ImagePath'; start = [string]$StartTypes[[int]$key.GetValue('Start', 3)] }
             if (-not $isDriver) {
                 $detail.account = Get-Value $key 'ObjectName'
-                $parameters = $key.OpenSubKey('Parameters')
-                if ($parameters) { $detail.library = Get-Value $parameters 'ServiceDll' }
+                # Windows shows a few of these only to administrators. The service itself is still listed.
+                try {
+                    $parameters = $key.OpenSubKey('Parameters')
+                    if ($parameters) { $detail.library = Get-Value $parameters 'ServiceDll' }
+                } catch { Add-Skipped service }
             }
             New-Entry $(if ($isDriver) { 'driver' } else { 'service' }) $n $label $detail
         } catch { Add-Skipped service }
@@ -894,7 +901,10 @@ function Get-Warnings($snapshots) {
     }
     foreach ($s in $snapshots) {
         foreach ($p in Get-NotRead $s) { Get-UnreadText $p }
-        foreach ($p in $s.skipped.PSObject.Properties) { "Some entries could not be read: $($Areas[$p.Name].label)." }
+        foreach ($p in $s.skipped.PSObject.Properties) {
+            if ($s.admin) { "Some details could not be read: $($Areas[$p.Name].label)." }
+            else { "Some details could not be read: $($Areas[$p.Name].label). This is normal: Windows shows some of them only to administrators." }
+        }
     }
 }
 
@@ -1092,9 +1102,87 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--page);padding:.
 <p>$(& $e $intro)</p>
 $(& $list 'notes' $result.warnings)
 $($sections -join "`n")
-<p class="quiet">Residue $ResidueVersion. This file stays on your PC. It can contain your user name and program names, so read it before you share it.</p>
+<p class="quiet">Residue $ResidueVersion. This file stays on your PC. It can contain your user name and program names, so don't post it. Make a copy for sharing instead: use the button in Residue App, or .\residue.cmd share</p>
 </body></html>
 "@
+}
+
+# ---------------------------------------------------------------- A copy for sharing
+
+# Names that say nothing about a person. Replacing them would only garble the text.
+$CommonNames = 'user', 'users', 'admin', 'administrator', 'owner', 'public', 'default', 'default user', 'all users', 'guest', 'home', 'desktop', 'laptop', 'windows', 'microsoft', 'workgroup', 'azuread', 'system'
+
+# Collects the names to replace: from this PC, and from the paths in the text, which may come from another PC.
+function Get-PrivateNames([string]$text) {
+    $found = New-Object System.Collections.Generic.List[object]
+    $add = { param($name, $put, $whole = $true) if ($name -and $name.Trim().Length -ge 3 -and $CommonNames -notcontains $name.Trim()) { $found.Add([pscustomobject]@{ name = $name.Trim(); put = $put; whole = $whole }) } }
+    $people = @($env:USERNAME)
+    if ($env:USERPROFILE) { $people += Split-Path $env:USERPROFILE -Leaf }
+    # The full name shown on the sign-in screen. Asking Windows' account service instead can take a minute.
+    $signIn = Open-Key 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI'
+    if ($signIn) { $people += Get-Value $signIn 'LastLoggedOnDisplayName' }
+    $people += [regex]::Matches($text, '(?i)[\\/]Users[\\/]+([^\\/:*?"<>|\r\n]+)(?=[\\/])') | ForEach-Object { $_.Groups[1].Value }
+    foreach ($person in $people | Select-Object -Unique) {
+        & $add $person '[user]'
+        # First and last names also appear alone. These must match exactly, because "will" is a word, too.
+        if ($person -match '\s') { foreach ($part in $person -split '\s+') { & $add $part '[user]' $false } }
+    }
+    foreach ($pc in $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERDNSDOMAIN | Select-Object -Unique) { & $add $pc '[PC]' }
+    # Longest first, so that no half of a name is left over.
+    $found | Sort-Object { $_.name.Length } -Descending
+}
+
+function Hide-Private([string]$text, $names) {
+    # Personal folders that were moved out of the user's folder.
+    foreach ($folder in 'MyDocuments', 'Desktop', 'MyPictures', 'MyVideos', 'MyMusic', 'UserProfile') {
+        $path = [Environment]::GetFolderPath($folder)
+        if ($path -and $path -notmatch '^[A-Za-z]:\\Users\\') { $text = $text -replace ([regex]::Escape($path) + '(?![^\\/"\s])'), "C:\Users\[user]\$($folder -replace '^My|^UserProfile$')".TrimEnd('\') }
+    }
+    $text = $text -replace '(?<=//)[^/\s@]+@', '[hidden]@'
+    $secret = '[\w-]*(?:password|passwd|token|secret|api[-_]?key)[\w-]*'
+    $text = $text -replace "(?i)(${secret}[`"']?\s*[=:]\s*|(?<=^|\s)[-/]+$secret\s+)(`"[^`"]*`"|'[^']*'|[^\s`"']+)", '$1[hidden]'
+    $text = $text -replace '[\w.+-]+@[\w-]+(\.[\w-]+)+', '[email]'
+    $text = $text -replace 'S-1-(5-21|12-1)(-\d+)+', 'S-1-$1-[hidden]'
+    $text = $text -replace '(?i)([\\/]Users[\\/]+)(?!(?:Public|Default|Default User|All Users)(?:[\\/"\s]|$))[^\\/:*?"<>|\r\n]+', '$1[user]'
+    $text = $text -replace '(?i)(OneDrive - )[^\\/:*?"<>|\r\n]+', '$1[organisation]'
+    # Folder names can be private. The file name stays, because it is needed to understand the finding.
+    $text = $text -replace '(?i)([\\/](?:Documents|Desktop|Downloads|Pictures|Videos|Music|OneDrive[^\\/"]*)[\\/]+)(?:[^\\/:*?"<>|\r\n]*[^\\/:*?"<>|\s][\\/]+)+', '$1[folder]\'
+    $text = $text -replace '(?<![\\\w:])\\\\(?![?.]\\)[^\\/\s"]+\\', '\\[server]\'
+    foreach ($n in $names) {
+        $text = $text -replace "$(if ($n.whole) { '(?i)' } else { '(?-i)' })(?<![\p{L}\p{N}])$([regex]::Escape($n.name))(?![\p{L}\p{N}])", $n.put
+    }
+    $text
+}
+
+# Plain text, because it can be pasted anywhere and is easy to check first.
+function ConvertTo-ShareText($result) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $program = $(if ($result.program) { $result.program } else { 'the install' })
+    $lines.Add($(if ($result.mode -eq 'leftovers') { "What $program left behind" } else { "What changed$(if ($result.program) { " with $program" })" }))
+    foreach ($w in $result.warnings) { $lines.Add("Note: $w") }
+    foreach ($group in Get-Groups $result) {
+        $lines.Add(''); $lines.Add("== $($group.title) ($($group.findings.Count))")
+        foreach ($f in $group.findings) {
+            $lines.Add(''); $lines.Add("$($f.label), $($f.status): $($f.name)")
+            if ($f.publisher) { $lines.Add("  signed by $($f.publisher)") }
+            foreach ($c in $f.clues) { $lines.Add("  ! $c") }
+            foreach ($l in Get-Lines $f) { $lines.Add("  $l") }
+            if ($f.link) { $lines.Add("  link: $($f.link)") }
+        }
+    }
+    if (-not @($result.findings).Count) { $lines.Add(''); $lines.Add((Get-NothingText $result)) }
+    $names = @(Get-PrivateNames ($lines -join "`n"))
+    $safe = foreach ($line in $lines) { (Hide-Private $line $names) -replace '\p{C}', '?' }
+    @("Residue $ResidueVersion, copy for sharing",
+        'User names, the PC name, account numbers, email addresses and personal folder names were replaced.',
+        'Read this before you post it. Residue cannot recognise every private detail, and the names of your programs are still here.',
+        '') + $safe -join "`r`n"
+}
+
+function Save-Share($result, [string]$id) {
+    $file = Join-Path $Folder "$id-share.txt"
+    Save-Text $file (ConvertTo-ShareText $result)
+    $file
 }
 
 # ---------------------------------------------------------------- Commands
@@ -1196,7 +1284,7 @@ function Select-Install {
             # Installs of the same file differ only in their date. The newest one counts.
             if (@($wanted | ForEach-Object { $_ -replace '-\d{8}-\d{6}$', '' } | Select-Object -Unique).Count -eq 1) { $wanted = @($wanted[0]) }
         }
-        if ($wanted.Count -gt 1) { throw "Say which install to check, for example: .\residue.cmd leftovers -Name $($wanted[0])`nThere are: $($wanted -join ', ')" }
+        if ($wanted.Count -gt 1) { throw "Say which install to check, for example: .\residue.cmd $Command -Name $($wanted[0])`nThere are: $($wanted -join ', ')" }
     }
     foreach ($part in 'before', 'after') {
         if (-not (Test-Path -LiteralPath (Join-Path $Folder "$($wanted[0])-$part.json"))) { throw "There is no `"$part`" snapshot called '$($wanted[0])'." }
@@ -1226,7 +1314,21 @@ function Publish-Result($result, [string]$file = "$Name-report.html") {
     $report = Join-Path $Folder $file
     Save-Text $report (ConvertTo-Report $result)
     Write-Host "Report: $report"
+    if ($Share) { Publish-Share $result ($file -replace '(-report)?\.html$', ''); return }
     if (-not $NoOpen) { Invoke-Item -LiteralPath $report }
+}
+
+function Publish-Share($result, [string]$id) {
+    $copy = Save-Share $result $id
+    Write-Host "Copy for sharing: $copy"
+    Write-Host 'Read it before you post it. Residue cannot recognise every private detail.'
+    if (-not $NoOpen) { Invoke-Item -LiteralPath $copy }
+}
+
+function Invoke-Share {
+    $install = Select-Install
+    $result = New-Result (Import-Snapshot (Join-Path $Folder "$install-before.json")) (Import-Snapshot (Join-Path $Folder "$install-after.json"))
+    Publish-Share $result $install
 }
 
 function Write-Unread($snapshot) {
@@ -1246,10 +1348,11 @@ function Invoke-Residue {
             Write-Host '  .\residue.cmd after         compare, and open the report'
             Write-Host ''
             Write-Host '  .\residue.cmd leftovers     after uninstalling: show what the program left behind'
+            Write-Host '  .\residue.cmd share         make a copy without your private details, to ask for help'
             Write-Host '  .\residue.cmd show          list what starts by itself or weakens protection now'
             Write-Host '  .\residue.cmd compare A B   compare two snapshot files'
             Write-Host ''
-            Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -NoPrompt   -Deep   -Force'
+            Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -NoPrompt   -Share   -Deep   -Force'
         }
         'watch' { Invoke-Watch }
         'before' {
@@ -1262,6 +1365,7 @@ function Invoke-Residue {
             Publish-Result (Get-Comparison)
         }
         'leftovers' { Invoke-Leftovers }
+        'share' { Invoke-Share }
         'compare' {
             if (-not $First -or -not $Second) { throw 'Give two snapshot files: .\residue.cmd compare before.json after.json' }
             Publish-Result (New-Result (Import-Snapshot $First) (Import-Snapshot $Second))

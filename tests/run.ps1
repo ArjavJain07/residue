@@ -360,6 +360,55 @@ try {
     Test 'names: shown in the report' {
         True ((ConvertTo-Report ([pscustomobject]@{ mode = 'changes'; before = 'a'; after = 'b'; program = ''; warnings = @(); findings = @(& $signed startup 'k' 'Steam' 'C:\n\6.exe' valid 'Valve Corp.') })) -match 'Opens Steam when you sign in\.</span>')
     }
+    $people = { param($text) @(Get-PrivateNames $text) }
+    Test 'share: replaces private details' {
+        foreach ($c in @(
+            @('C:\Users\Zora Quill\AppData\Local\x.exe', 'C:\Users\[user]\AppData\Local\x.exe'),
+            @('"c:/users/zora/x.exe" /S', '"c:/users/[user]/x.exe" /S'),
+            @('C:\Users\ZORAQU~1\x.exe', 'C:\Users\[user]\x.exe'),
+            @('folder: C:\Users\Zora', 'folder: C:\Users\[user]'),
+            @('C:\Users\Zora\Documents\Divorce papers\2026\a tool.exe /S /q', 'C:\Users\[user]\Documents\[folder]\a tool.exe /S /q'),
+            @('C:\Users\Zora\OneDrive - Contoso Ltd\Plans\a.exe', 'C:\Users\[user]\OneDrive - [organisation]\[folder]\a.exe'),
+            @('Task S-1-5-21-1326781838-1725453237-3268527573-1001Core', 'Task S-1-5-21-[hidden]Core'),
+            @('mail zora.quill@example.com now', 'mail [email] now'),
+            @('http://zora:hunter2@proxy.example:8080', 'http://[hidden]@proxy.example:8080'),
+            @('a.exe --api-key abc123 /x', 'a.exe --api-key [hidden] /x'),
+            @('a.exe /password="my dog" /x', 'a.exe /password=[hidden] /x'),
+            @('\\ZORA-NAS\apps\a.exe', '\\[server]\apps\a.exe'))) { Same (Hide-Private $c[0] (& $people $c[0])) $c[1] }
+    }
+    Test 'share: keeps what a helper needs' {
+        foreach ($text in 'C:\Users\Public\sync.ps1', '%SystemRoot%\System32\svchost.exe -k netsvcs', 'C:\Program Files\App\a.exe /S', 'HKLM\Software\Microsoft\Windows\CurrentVersion\Run',
+            '\\.\root\subscription', 'powershell.exe -WindowStyle Hidden -File C:\x.ps1', '192.168.1.1, 8.8.8.8', 'version: 2.1') { Same (Hide-Private $text (& $people $text)) $text }
+    }
+    Test 'share: nothing about this PC or a name from a path is left anywhere' {
+        $c = "C:\Users\Zora O'Quill\AppData\t.exe"; $me = "C:\Users\$env:USERNAME\a.exe"
+        $r = New-Result (Snap @((New-Entry startup 'c' 'c' @{ command = 'x' }))) (Snap @((New-Entry startup 'c' 'c' @{ command = $me }),
+            (New-Entry startup 'a' "Zora O'Quill's tool" @{ command = $c }), (New-Entry task 't' "Backup_$env:COMPUTERNAME" @{ command = "x.exe /for $env:USERNAME"; author = "$env:COMPUTERNAME\$env:USERNAME" }),
+            (New-Entry startup 'q' 'Quiet will tool for Zora' @{ command = 'C:\q.exe' })))
+        $text = ConvertTo-ShareText $r
+        foreach ($name in 'Zora', "O'Quill", $env:COMPUTERNAME) { True ($text.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -lt 0) "left in the copy: a private name in $($text -split "`n" | Where-Object { $_ -match [regex]::Escape($name) })" }
+        if ($CommonNames -notcontains $env:USERNAME) { True ($text.IndexOf($env:USERNAME, [StringComparison]::OrdinalIgnoreCase) -lt 0) 'the user name is left in the copy' }
+        foreach ($wanted in "[user]'s tool", 'Quiet will tool for [user]', 'Backup_[PC]', 'Look closely|Worth knowing') { True ($text -match $(if ($wanted -like '*|*') { $wanted } else { [regex]::Escape($wanted) })) "missing: $wanted" }
+    }
+    Test 'share: is quick, because the window waits for it' {
+        $clock = [Diagnostics.Stopwatch]::StartNew(); [void](Get-PrivateNames 'x'); True ($clock.Elapsed.TotalSeconds -lt 5) "took $($clock.Elapsed.TotalSeconds) s"
+    }
+    Test 'share: the command writes the copy from saved snapshots' {
+        $dir = "$temp\share"; [void](New-Item -ItemType Directory $dir)
+        Save-Text "$dir\zed-before.json" (Snap @() | ConvertTo-Json -Depth 6)
+        Save-Text "$dir\zed-after.json" (Snap (New-Entry startup 'k' 'Zed' @{ command = 'C:\Users\Zora\z.exe' }) | ConvertTo-Json -Depth 6)
+        $out = & $tool share zed -Folder $dir -NoOpen 6>&1 | Out-String
+        True ($out -match 'zed-share\.txt'); $text = [IO.File]::ReadAllText("$dir\zed-share.txt")
+        True ($text -match 'added: Zed' -and $text -match 'Users\\\[user\]\\z\.exe' -and $text -notmatch 'Zora')
+        True ((& $tool share nothing -Folder $dir -NoOpen 6>&1 | Out-String) -match 'No saved install')
+        [void](& $tool compare "$dir\zed-before.json" "$dir\zed-after.json" -Share -Folder $dir -NoOpen 6>&1)
+        True (Test-Path "$dir\default-share.txt")
+    }
+    Test 'warnings: say when a gap is normal' {
+        $s = Snap @(); $s.skipped = [pscustomobject]@{ service = 2 }
+        True ((New-Result $s $s).warnings -match 'This is normal: Windows shows some of them only to administrators')
+        $s.admin = $true; True ((New-Result $s $s).warnings -match 'could not be read: Background service\.$')
+    }
     Test 'watch: refuses missing and unsuitable files before doing anything' {
         [IO.File]::WriteAllText("$temp\notes.txt", 'x')
         foreach ($c in @('', 'Name the installer'), @("$temp\none.exe", 'There is no file'), @("$temp\notes.txt", 'can start .exe')) {
