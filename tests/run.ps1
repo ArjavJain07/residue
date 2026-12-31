@@ -155,6 +155,8 @@ try {
             $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"; $saved = [IO.File]::ReadAllBytes($hosts)
             & $tool before -Folder $temp -Name live 6>$null
             try {
+                # A brand-new Windows account has no Run key yet.
+                if (-not (Test-Path $run)) { [void](New-Item $run) }
                 Set-ItemProperty $run 'ResidueTest' 'cmd /c echo https://example.com'
                 [void](schtasks /create /f /tn ResidueTest /sc onlogon /tr notepad.exe)
                 Add-Content $hosts "`r`n127.0.0.1 residue.example"
