@@ -15,7 +15,7 @@ if ($OlderUrl) {
 function Get-Truth {
     foreach ($class in '*', 'Directory', 'Folder', 'Drive', 'Directory\Background', 'AllFilesystemObjects') {
         foreach ($part in 'shellex\ContextMenuHandlers', 'shellex\DragDropHandlers', 'shellex\PropertySheetHandlers', 'shell') {
-            reg query "HKLM\Software\Classes\$class\$part" 2>$null | Where-Object { $_ -match "\\$([regex]::Escape($part))\\" } | ForEach-Object { "explorer $_" }
+            cmd /c "reg query `"HKLM\Software\Classes\$class\$part`" 2>nul" | Where-Object { $_ -match "\\$([regex]::Escape($part))\\" } | ForEach-Object { "explorer $_" }
         }
     }
     Get-CimInstance Win32_Service | ForEach-Object { "service $($_.Name)" }
@@ -36,3 +36,4 @@ $r = & "$PSScriptRoot\..\residue.ps1" compare "$out\t-before.json" "$out\t-after
 $r.findings | ForEach-Object { "$($_.level) | $($_.area) $($_.change) | $($_.name) | link: $($_.link) | $(($_.fields | ForEach-Object { "$($_.field): $($_.before) -> $($_.after)" }) -join '; ')" }
 '=== INDEPENDENT LIST OF CHANGES'
 Compare-Object $before @(Get-Truth) | ForEach-Object { "$(if ($_.SideIndicator -eq '=>') { '+' } else { '-' }) $($_.InputObject)" }
+exit 0  # A missing registry key above is not a failure.
