@@ -3,6 +3,7 @@
     Shows what a program really changed on your Windows PC, in plain words.
 .DESCRIPTION
     residue watch FILE    Do everything in one go: snapshot, start the installer, compare, open a report.
+    residue check         Look at this PC as it is now, and show what is new since the last check.
     residue before        Take a snapshot before you install something.
     residue after         Take another one, compare them and open a report.
     residue leftovers     After uninstalling a program, show what it left behind.
@@ -23,7 +24,7 @@
 .PARAMETER NoPrompt
     With watch: compare as soon as the installer's own process ends, without asking. -Json does the same.
 .PARAMETER Share
-    With watch, after, leftovers and compare: also make the copy for sharing.
+    With watch, check, after, leftovers and compare: also make the copy for sharing.
 .PARAMETER Deep
     Fingerprint whole files instead of their size, date, start and end. Slower, but harder to fool.
 .PARAMETER Force
@@ -31,7 +32,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][ValidateSet('watch', 'before', 'after', 'leftovers', 'share', 'show', 'compare', 'help')][string]$Command = 'help',
+    [Parameter(Position = 0)][ValidateSet('watch', 'check', 'before', 'after', 'leftovers', 'share', 'show', 'compare', 'help')][string]$Command = 'help',
     [Parameter(Position = 1)][string]$First,
     [Parameter(Position = 2)][string]$Second,
     [ValidatePattern('^[A-Za-z0-9_-]{1,40}$')][string]$Name = 'default',
@@ -45,7 +46,7 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.9.0'
+$ResidueVersion = '0.10.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -675,23 +676,45 @@ function Get-CommandOf($item) {
 }
 
 $script:Signers = @{}
-function Get-Signer([string]$path) {
-    if (-not $script:Signers.ContainsKey($path)) {
-        $state = 'unknown'; $signer = ''
-        if ($path -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-            try {
-                $s = Get-AuthenticodeSignature -LiteralPath $path
-                switch ([string]$s.Status) {
-                    'Valid' { $state = 'valid'; $signer = $s.SignerCertificate.GetNameInfo('SimpleName', $false) }
-                    'NotSigned' { $state = 'none' }
-                    'UnknownError' { $state = 'none' }
-                    default { $state = 'bad'; $signer = $_ }
-                }
-            } catch { $state = 'unknown' }
-        }
-        $script:Signers[$path] = [pscustomobject]@{ state = $state; name = $signer }
+$ReadSignature = {
+    param([string]$path)
+    $state = 'unknown'; $signer = ''
+    if ($path -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+        try {
+            $s = Get-AuthenticodeSignature -LiteralPath $path
+            switch ([string]$s.Status) {
+                'Valid' { $state = 'valid'; $signer = $s.SignerCertificate.GetNameInfo('SimpleName', $false) }
+                'NotSigned' { $state = 'none' }
+                'UnknownError' { $state = 'none' }
+                default { $state = 'bad'; $signer = $_ }
+            }
+        } catch { $state = 'unknown' }
     }
+    [pscustomobject]@{ state = $state; name = $signer }
+}
+function Get-Signer([string]$path) {
+    if (-not $script:Signers.ContainsKey($path)) { $script:Signers[$path] = & $ReadSignature $path }
     $script:Signers[$path]
+}
+
+# Reads many signatures at once, a few at a time so that the PC stays usable. Anything missed here is read later.
+function Read-Signers($paths) {
+    $todo = @($paths | Where-Object { $_ -and -not $script:Signers.ContainsKey($_) } | Sort-Object -Unique)
+    if (-not $todo.Count) { return }
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, [Math]::Max(1, [Math]::Min(4, [Environment]::ProcessorCount - 1))); $pool.Open()
+    try {
+        $jobs = @(foreach ($path in $todo) {
+            $shell = [PowerShell]::Create(); $shell.RunspacePool = $pool
+            [void]$shell.AddScript($ReadSignature.ToString()).AddArgument($path)
+            @{ path = $path; shell = $shell; handle = $shell.BeginInvoke() }
+        })
+        $done = 0
+        foreach ($job in $jobs) {
+            try { $r = @($job.shell.EndInvoke($job.handle)); if ($r.Count) { $script:Signers[$job.path] = $r[0] } } catch { Write-Verbose "read later: $($job.path)" }
+            $job.shell.Dispose()
+            if ($script:Progress) { $script:Progress.text = 'who made each program'; $script:Progress.done = ++$done; $script:Progress.total = $todo.Count }
+        }
+    } finally { $pool.Dispose() }
 }
 
 # Windows programs whose job is to run something else.
@@ -724,7 +747,8 @@ function Find-KnownName($item, [string]$program) {
     # A shared Windows program says nothing about the code it is told to run.
     if (-not $file -or $file -match $Runners -or $file -eq 'svchost.exe') { return }
     $name = $(if ('service', 'driver' -contains $item.area) { $item.id } else { $item.name })
-    $known = Get-KnownNames | Where-Object { $_.area -eq $item.area -and $name -like $_.name } | Select-Object -First 1
+    $known = $null
+    foreach ($k in Get-KnownNames) { if ($k.area -eq $item.area -and $name -like $k.name) { $known = $k; break } }
     if (-not $known) { return }
     $signer = Get-Signer $program
     if ($signer.state -ne 'valid') { return }
@@ -732,16 +756,45 @@ function Find-KnownName($item, [string]$program) {
 }
 
 # Reasons to look closer. These are clues, not proof.
+# Hidden tasks and rundll32 are normal inside Windows. The name of a task proves nothing, so this checks the code it runs.
+function Test-WindowsTask($item) {
+    if ($item.area -ne 'task' -or $item.id -notlike '\Microsoft\Windows\*') { return $false }
+    $command = [string](Get-Fields $item.detail)['command']
+    if ($command -match '^component (\{[0-9A-Fa-f-]+\})$') {
+        $code = Get-ComponentFile $Matches[1]
+        # Some components have no file of their own, because a Windows service provides them.
+        if (-not $code) { return -not (Open-Key "HKCU\Software\Classes\CLSID\$($Matches[1])") }
+        $code = Get-ProgramPath $code
+    }
+    elseif ($command -match '^"?(%windir%|%SystemRoot%|[A-Z]:\\Windows)\\system32\\rundll32\.exe"?\s+(/d\s+)?(?<dll>[^\s,]+\.dll),\w+$') {
+        $code = [Environment]::ExpandEnvironmentVariables($Matches['dll'])
+        if ($code -notmatch '[\\/]') { $code = "$env:SystemRoot\System32\$code" }
+    }
+    else {
+        $code = Get-ProgramPath $command
+        if (($code -split '[\\/]')[-1] -match $Runners) { return $false }
+        $rest = $command -replace '^("[^"]+"|\S+)', '' -replace '%(windir|SystemRoot)%', ''
+        # A Windows program that is given a file or an address may be running somebody else's code.
+        if ($rest -match '[\\%;]|//|\.[a-z]{2,4}(\s|"|$)') { return $false }
+    }
+    if ($code -notmatch '[\\/]') { $code = "$env:SystemRoot\System32\$code" }
+    $signer = Get-Signer $code
+    $signer.state -eq 'valid' -and $signer.name -match '^Microsoft (Windows( Publisher)?|Corporation)$'
+}
+# The two "open a window here" menu items that come with Windows.
+$WindowsMenus = 'cmd.exe /s /k pushd "%V"', "powershell.exe -noexit -command Set-Location -literalPath '%V'"
+
 function Get-Clues($item) {
     $d = Get-Fields $item.detail
     $command = Get-CommandOf $item
+    $windowsOwn = (Test-WindowsTask $item) -or ($item.area -eq 'explorer' -and $WindowsMenus -contains $command)
     if ($RunsCode -contains $item.area -and $command) {
         $program = Get-ProgramPath $command
         $file = ($program -split '[\\/]')[-1]
         if ("$program $command" -match '\\(Temp|Tmp|Downloads)\\|[A-Z]:\\Users\\Public\\|[A-Z]:\\(PerfLogs|\$Recycle\.Bin)\\') {
             'It runs from a temporary or shared folder, where installed programs do not normally live.'
         }
-        if ($file -match $Runners) {
+        if ($file -match $Runners -and -not $windowsOwn) {
             "It uses $file, a Windows tool that can run other code. What matters is the rest of the command."
         }
         if ($command -match '\s[-/]e[a-z]*\s+[A-Za-z0-9+/=]{20,}') { 'Part of the command is encoded, which hides what it does.' }
@@ -757,7 +810,8 @@ function Get-Clues($item) {
         # Other makers rename themselves now and then, so only Windows' own names are strict.
         if ($known -and -not $known.fits -and $known.maker -eq 'Microsoft') { "It uses the name of a part of Windows, but its file is signed by $($known.signer.TrimEnd('.')), not Microsoft." }
     }
-    if ($item.area -eq 'task' -and $d['hidden'] -eq 'True') { 'The task is marked as hidden, so Task Scheduler does not show it by default.' }
+    if ($item.area -eq 'task' -and $d['hidden'] -eq 'True' -and -not $windowsOwn) { 'The task is marked as hidden, so Task Scheduler does not show it by default.' }
+    if ($item.area -eq 'defender' -and $item.name -match '^[A-Z]:\\?$|^[A-Z]:\\(Users|Windows|ProgramData)\\?$|\\(Temp|Downloads)\\?$|^\.?(exe|dll|ps1|bat|cmd|js|vbs)$') { 'This exception is very broad, so a lot could hide behind it.' }
     if ($d['forced'] -eq 'True') { 'It is installed by a policy, so the browser will not let you remove it. This is normal only on a work or school PC.' }
     if ($item.area -eq 'hosts' -and $item.name -match '(^|\.)(microsoft|windowsupdate|google|paypal|virustotal|malwarebytes|avast|kaspersky|bitdefender|eset|norton|mcafee)\.') {
         'It affects a security, update, payment or sign-in site.'
@@ -994,12 +1048,149 @@ function New-Leftovers($before, $after, $now) {
     }
 }
 
+# ---------------------------------------------------------------- Checking the PC as it is
+# Everything on a normal PC is unusual to somebody, so the bar is higher here than for a change that was just made.
+
+# Signs that many honest programs show, too. One alone is worth knowing. Two together deserve a closer look.
+$MildClues = '^(The file is not signed|The task is marked as hidden|The command contains a web address|It uses \S+, a Windows tool|It is installed by a policy)'
+
+# Root certificates that come with Windows itself, by thumbprint.
+$WindowsRoots = -split '
+    0119E81BE9A14CD8E22F40AC118C687ECBA3F4D8 06F1AA330B927B753A40E68CDF22E34BCBEF3352 18F7C1FCC3090203FD5BAA2F861A754976C8DD25
+    245C97DF7514E7CF2DF8BE72AE957B9E04741E85 31F9FC8BA3805986B721EA7295C65B3A44534274 3B1EFD3A66EA28B16697394703A72CA340A05BD5
+    7F88CD7223F3C813818C994614A89C99FA3B5247 8F43288AD272F3103B6FB1428485EA3014C0BCFE 92B46C76E13054E104F230517E6E504D43AB10B5
+    A43489159A520F0D93D032CCAF37E7FE20A8B419 BE36A4562FB2EE05DBB3D32323ADF445084ED656 CDD4EEAE6000AC7F40C3802C171E30148030C072'
+
+# Windows keeps Microsoft's list of trusted root certificates in the registry. It contains the thumbprint of each one.
+$script:RootList = $null
+function Get-RootList {
+    if ($null -eq $script:RootList) {
+        $script:RootList = ''
+        $key = Open-Key 'HKLM\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\AutoUpdate'
+        if ($key) { $bytes = $key.GetValue('EncodedCtl'); if ($bytes -is [byte[]]) { $script:RootList = [BitConverter]::ToString($bytes) -replace '-', '' } }
+    }
+    $script:RootList
+}
+
+# Is this one of the sensitive settings that every Windows PC has?
+function Test-UsualSetting($item) {
+    $d = Get-Fields $item.detail
+    switch ($item.area) {
+        'wmi' { ($d['kind'] -eq 'NTEventLogEventConsumer' -and $item.name -eq 'SCM Event Log Consumer') -or ($d['query'] -eq 'select * from MSFT_SCMEventLogEvent') }
+        'hijack' {
+            $usual = @{
+                'Shell' = '^explorer\.exe$'; 'Userinit' = '^(%SystemRoot%|[A-Z]:\\Windows)\\system32\\userinit\.exe,?$'; 'BootExecute' = '^autocheck autochk (/q /v )?\*$'
+                'Security Packages' = '^("")?$|^((kerberos|msv1_0|schannel|wdigest|tspkg|pku2u|cloudAP)[\s,;]*)+$'; 'Notification Packages' = '^((scecli|rassfm)[\s,;]*)+$'
+            }[$item.name]
+            [bool]($usual -and $d['value'] -match $usual)
+        }
+        'cert' {
+            $print = [string]$d['thumbprint']
+            $WindowsRoots -contains $print -or ($print -match '^[0-9A-F]{40}$' -and ((Get-RootList).Contains($print) -or [bool](Open-Key "HKLM\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\Certificates\$print")))
+        }
+        default { $false }
+    }
+}
+
+function Get-CheckLevel($f, $item) {
+    if ($f.change -eq 'removed') { return 'info' }
+    if ('wmi', 'hijack', 'cert' -contains $f.area) { return $(if (Test-UsualSetting $item) { 'info' } else { 'high' }) }
+    if ($f.area -eq 'defender' -and $f.id -eq 'realtime') { return 'high' }
+    $mild = @($f.clues | Where-Object { $_ -match $MildClues }).Count
+    if (@($f.clues).Count -gt $mild -or $mild -ge 2) { return 'high' }
+    # Updaters of well-known programs often hide their task. The signature was already checked against the name.
+    if ($mild -and $f.known -and $f.clues[0] -like 'The task is marked as hidden*') { return 'info' }
+    if ($mild -or 'hosts', 'proxy', 'defender' -contains $f.area) { return 'notice' }
+    'info'
+}
+
+# One line that stands for many entries. The names are inside.
+function New-List([string]$area, [string]$label, [string]$status, $entries, [string]$what, [string]$why, [string]$undo) {
+    $entries = @($entries)
+    [pscustomobject]@{
+        level = 'info'; link = ''; change = 'list'; status = $status; note = ''; area = $area; label = $label; name = "$($entries.Count) $(if ($entries.Count -eq 1) { 'entry' } else { 'entries' })"; id = "list $label"
+        publisher = ''; known = ''; detail = [pscustomobject]@{ entries = $entries }; fields = @(); uses = @(); clues = @(); what = $what; why = $why; undo = $undo; attack = ''
+    }
+}
+function Get-ListLine($f) { "$($f.name)$(if ($f.known) { ": $($f.known)" })$(if ($f.publisher) { " ($($f.publisher))" })" }
+
+function New-Check($now, $last = $null) {
+    $findings = New-Object System.Collections.ArrayList
+    $seen = @{}; $windows = @(); $updated = @()
+    $changes = @(if ($last) { Compare-Snapshot $last $now })
+    $standing = @($now.items | Where-Object { $_.area -ne 'file' })
+    Read-Signers @($standing + @($changes | ForEach-Object item) | ForEach-Object { $c = Get-CommandOf $_; if ($c) { Get-ProgramPath $c } })
+
+    foreach ($c in $changes) {
+        $seen["$($c.item.area)|$($c.item.id)"] = $true
+        $f = Add-Explanation $c
+        $f.level = Get-CheckLevel $f $c.item
+        $f.status = @{ added = 'new since the last check'; changed = 'changed since the last check'; removed = 'gone since the last check' }[$c.change]
+        # Updates change a lot. Verified ones without any warning sign are counted, not listed one by one.
+        if ($f.level -eq 'info' -and $c.change -ne 'removed') {
+            if ($f.publisher -match '^Microsoft Windows( Publisher)?$' -or (Test-UsualSetting $c.item) -or (Test-WindowsTask $c.item)) { $windows += Get-ListLine $f; continue }
+            if ($f.area -eq 'file' -and $f.publisher) { $updated += Get-ListLine $f; continue }
+        }
+        [void]$findings.Add($f)
+    }
+    $rest = [ordered]@{}; $roots = @{}; $oddRoots = @()
+    foreach ($i in $standing) {
+        if ($seen["$($i.area)|$($i.id)"]) { continue }
+        # Windows shows each certificate of the PC again for the user.
+        if ($i.area -eq 'cert') { if ($roots[$i.detail.thumbprint]) { continue }; $roots[$i.detail.thumbprint] = $true }
+        $f = Add-Explanation ([pscustomobject]@{ change = 'present'; item = $i; fields = @() })
+        $f.level = Get-CheckLevel $f $i; $f.status = 'on this PC'
+        if ($i.area -eq 'cert' -and $f.level -eq 'high') { $oddRoots += $f; continue }
+        if ($f.level -ne 'info') { [void]$findings.Add($f); continue }
+        if (-not $rest.Contains($i.area)) { $rest[$i.area] = New-Object System.Collections.ArrayList }
+        [void]$rest[$i.area].Add((Get-ListLine $f))
+    }
+    # A company can add many certificates at once. One line for all of them keeps the other findings visible.
+    if ($oddRoots.Count -gt 10) {
+        $a = $Areas.cert; $many = New-List cert $a.label 'on this PC' ($oddRoots | ForEach-Object name | Sort-Object) $a.what $a.why $a.undo
+        $many.level = 'high'; $many.clues = @("Microsoft's list of trusted certificates does not include these."); [void]$findings.Add($many)
+    } else {
+        foreach ($f in $oddRoots) { $f.clues = @("Microsoft's list of trusted certificates does not include it."); [void]$findings.Add($f) }
+    }
+    $levels = @($LevelNames.Keys); $areaOrder = @($Areas.Keys)
+    $sorted = @($findings | Sort-Object { $levels.IndexOf($_.level) }, { $areaOrder.IndexOf($_.area) }, name)
+    $since = 'since the last check'
+    if ($updated.Count) { $sorted += New-List file 'Updated programs' $since ($updated | Sort-Object -Unique) 'These files have new contents and a valid signature from their maker.' 'Programs that update themselves do this all the time.' 'There is usually nothing to do.' }
+    if ($windows.Count) { $sorted += New-List file 'Changes to Windows itself' $since ($windows | Sort-Object -Unique) 'These parts of Windows are new or different, and Microsoft signed them.' 'Windows updates cause this.' 'There is usually nothing to do.' }
+    foreach ($area in $areaOrder | Where-Object { $rest.Contains($_) }) {
+        $a = $Areas[$area]
+        $sorted += New-List $area $a.label 'on this PC' ($rest[$area] | Sort-Object) $a.what $a.why $a.undo
+    }
+    [pscustomobject]@{
+        format = 'residue-result-1'; mode = 'check'; before = $(if ($last) { $last.taken } else { '' }); after = $now.taken; program = ''
+        warnings = @(Get-Warnings @(@($last) + $now | Where-Object { $_ }) | Select-Object -Unique); findings = $sorted
+    }
+}
+
+function Get-CheckIntro($result) {
+    $high = @($result.findings | Where-Object level -eq 'high').Count
+    $text = $(if ($high) { "$high $(if ($high -eq 1) { 'thing deserves' } else { 'things deserve' }) a closer look. Unusual doesn't mean bad: read the reasons, and look up names you don't recognise before you act." }
+        else { "Nothing here deserves a closer look by Residue's rules. That isn't proof that this PC is clean." })
+    "$text $(if ($result.before) { "Compared with the last check on $($result.before)." } else { 'This was the first check. The next one will also show what is new.' })"
+}
+
 # ---------------------------------------------------------------- Showing
 
 # Splits findings into the groups people see. Anything to look at closely stays on top, linked or not.
 # So do new drivers: many programs bring one made by somebody else, and drivers control the whole PC.
 function Test-KeepInPlace($f) { $f.level -eq 'high' -or ($f.area -eq 'driver' -and $f.change -eq 'added') }
+function Get-CheckGroups($result) {
+    $all = @($result.findings); $new = { $_.status -like '*since the last check' }
+    $groups = @(
+        @{ key = 'high'; title = $LevelNames.high; about = ''; findings = @($all | Where-Object { $_.level -eq 'high' }) }
+        @{ key = 'new'; title = 'Since the last check'; about = ''; findings = @($all | Where-Object { $_.level -ne 'high' } | Where-Object $new) }
+        @{ key = 'notice'; title = $LevelNames.notice; about = 'Many honest programs look like this, too. Check that you recognise the names.'; findings = @($all | Where-Object { $_.level -eq 'notice' -and $_.status -eq 'on this PC' }) }
+        @{ key = 'other'; title = 'Everything else'; about = "Residue noticed nothing unusual here. That doesn't make all of it harmless. Open a line to see the names."; findings = @($all | Where-Object { $_.level -eq 'info' -and $_.status -eq 'on this PC' }) }
+    )
+    foreach ($g in $groups) { if ($g.findings.Count) { [pscustomobject]$g } }
+}
 function Get-Groups($result) {
+    if ($result.mode -eq 'check') { Get-CheckGroups $result; return }
     foreach ($level in $LevelNames.Keys) {
         $group = @($result.findings | Where-Object { $_.level -eq $level -and ((Test-KeepInPlace $_) -or -not $result.program -or $_.link) })
         if ($group.Count) { [pscustomobject]@{ key = $level; title = $LevelNames[$level]; about = ''; findings = $group } }
@@ -1012,6 +1203,7 @@ function Get-Groups($result) {
 }
 
 function Get-Lines($f) {
+    if ($f.change -eq 'list') { $f.detail.entries; return }
     if ($f.uses.Count) { "file: $((Get-Fields $f.detail)['command'])"; "used by: $($f.uses -join ', ')" }
     if ($f.change -eq 'changed') {
         foreach ($x in $f.fields) { "$($x.field): $(if ($x.before) { $x.before } else { '(nothing)' }) -> $(if ($x.after) { $x.after } else { '(nothing)' })" }
@@ -1030,9 +1222,10 @@ function Get-NothingText($result) {
 
 function Write-Result($result) {
     if ($result.mode -eq 'leftovers') { Write-Clean "What $(if ($result.program) { $result.program } else { 'the install' }) left behind. If you haven't restarted since uninstalling, do that and check again." White }
+    if ($result.mode -eq 'check') { Write-Clean (Get-CheckIntro $result) White }
     foreach ($w in $result.warnings) { Write-Clean "Note: $w" Yellow }
     if (-not $result.findings.Count) { Write-Clean (Get-NothingText $result) Green; return }
-    $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray'; other = 'DarkGray' }
+    $colors = @{ high = 'Red'; notice = 'Yellow'; info = 'Gray'; other = 'DarkGray'; new = 'Cyan' }
     foreach ($group in Get-Groups $result) {
         Write-Host ''
         Write-Clean "$($group.title.ToUpper()) ($($group.findings.Count))" $colors[$group.key]
@@ -1081,6 +1274,8 @@ function ConvertTo-Report($result) {
         $heading = "What $(if ($result.program) { $result.program } else { 'the install' }) left behind"
         $intro = 'These changes were made during or after the install and are still here. If you have not restarted since uninstalling, do that and check again. Leftovers are common and mostly harmless. Another program may need some of them, so remove only what you understand. Residue does not look for leftover settings or personal files elsewhere.'
     }
+    $when = "Between $($result.before) and $($result.after)"
+    if ($result.mode -eq 'check') { $heading = "What's on this PC"; $intro = Get-CheckIntro $result; $when = "Checked on $($result.after)" }
     @"
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1091,14 +1286,14 @@ function ConvertTo-Report($result) {
 @media(prefers-color-scheme:dark){:root{--page:#1a1c18;--panel:#252822;--ink:#ebece5;--quiet:#a9ae9f;--line:#41453b;--high:#ff9a8f;--notice:#f0bd5c;--info:#a3bccb;--link:#8cc4ee}}
 *{box-sizing:border-box}body{margin:0 auto;max-width:56rem;padding:2rem 1.25rem 4rem;background:var(--page);color:var(--ink);font:1rem/1.55 "Segoe UI",system-ui,sans-serif}
 h1{font-size:2rem;margin:0 0 .25rem}h2{font-size:1.35rem;margin:2.25rem 0 .75rem;color:var(--c)}h2 small{font-weight:400}p{margin:0 0 .75rem;max-width:44rem}
-.high{--c:var(--high)}.notice{--c:var(--notice)}.info,.other{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
+.high{--c:var(--high)}.notice{--c:var(--notice)}.info,.other,.new{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
 details{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:.5rem}summary{cursor:pointer;padding:.7rem 1rem;overflow-wrap:anywhere}
 summary strong,summary .by{display:block}summary strong{font-size:1.08rem}details>div{padding:.75rem 1rem;border-top:1px solid var(--line)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--page);padding:.75rem;margin:0 0 .75rem;border-radius:4px;font:.875rem/1.5 Consolas,monospace}
 .clues{color:var(--high);font-weight:600;padding-left:1.2rem;margin:0 0 .75rem}.notes{padding:.75rem 1rem .75rem 2rem;border:1px solid var(--notice);border-radius:6px}a{color:var(--link)}.none{font-size:1.3rem;margin-top:2rem}
 </style></head><body>
 <h1>$(& $e $heading)</h1>
-<p class="quiet">Between $(& $e $result.before) and $(& $e $result.after)</p>
+<p class="quiet">$(& $e $when)</p>
 <p>$(& $e $intro)</p>
 $(& $list 'notes' $result.warnings)
 $($sections -join "`n")
@@ -1158,7 +1353,8 @@ function Hide-Private([string]$text, $names) {
 function ConvertTo-ShareText($result) {
     $lines = New-Object System.Collections.Generic.List[string]
     $program = $(if ($result.program) { $result.program } else { 'the install' })
-    $lines.Add($(if ($result.mode -eq 'leftovers') { "What $program left behind" } else { "What changed$(if ($result.program) { " with $program" })" }))
+    if ($result.mode -eq 'check') { $lines.Add("What's on this PC"); $lines.Add((Get-CheckIntro $result)) }
+    else { $lines.Add($(if ($result.mode -eq 'leftovers') { "What $program left behind" } else { "What changed$(if ($result.program) { " with $program" })" })) }
     foreach ($w in $result.warnings) { $lines.Add("Note: $w") }
     foreach ($group in Get-Groups $result) {
         $lines.Add(''); $lines.Add("== $($group.title) ($($group.findings.Count))")
@@ -1166,7 +1362,8 @@ function ConvertTo-ShareText($result) {
             $lines.Add(''); $lines.Add("$($f.label), $($f.status): $($f.name)")
             if ($f.publisher) { $lines.Add("  signed by $($f.publisher)") }
             foreach ($c in $f.clues) { $lines.Add("  ! $c") }
-            foreach ($l in Get-Lines $f) { $lines.Add("  $l") }
+            # Long lists of ordinary entries would say a lot about a person and help nobody.
+            if ($f.change -ne 'list') { foreach ($l in Get-Lines $f) { $lines.Add("  $l") } }
             if ($f.link) { $lines.Add("  link: $($f.link)") }
         }
     }
@@ -1302,6 +1499,20 @@ function Get-Leftovers([string]$install) {
     New-Leftovers $before $after $now
 }
 
+function Get-Check {
+    $file = Join-Path $Folder 'last-check.json'
+    $last = $null; $problem = ''
+    if (Test-Path -LiteralPath $file) { try { $last = Import-Snapshot $file } catch { $problem = 'The last check could not be read, so there is nothing to compare with.' } }
+    if ($last -and @($last.items | Where-Object { $_.area -eq 'file' -and $_.detail.fingerprint -like 'full:*' }).Count) { $script:Deep = $true }
+    Write-Step 'Checking this PC. This can take a minute or two.'
+    # Goes through JSON so that both snapshots have the same form.
+    $json = ConvertTo-Json (New-Snapshot) -Depth 6 -Compress
+    $result = New-Check ($json | ConvertFrom-Json) $last
+    if ($problem) { $result.warnings = @($problem) + $result.warnings }
+    Save-Text $file $json
+    $result
+}
+
 function Invoke-Leftovers {
     $install = Select-Install
     Write-Step "Checking what is left of: $install"
@@ -1343,7 +1554,9 @@ function Invoke-Residue {
             Write-Host ''
             Write-Host '  .\residue.cmd watch FILE    do it all: snapshot, start the installer FILE, compare'
             Write-Host ''
-            Write-Host '  Or step by step:'
+            Write-Host '  .\residue.cmd check         look at this PC now, and at what is new since the last check'
+            Write-Host ''
+            Write-Host '  Watch an install step by step:'
             Write-Host '  .\residue.cmd before        take a snapshot, then install your program'
             Write-Host '  .\residue.cmd after         compare, and open the report'
             Write-Host ''
@@ -1364,6 +1577,7 @@ function Invoke-Residue {
             if (-not (Test-Path -LiteralPath $beforeFile)) { throw "There is no `"before`" snapshot called '$Name'. Run .\residue.cmd before first." }
             Publish-Result (Get-Comparison)
         }
+        'check' { Publish-Result (Get-Check) 'check-report.html' }
         'leftovers' { Invoke-Leftovers }
         'share' { Invoke-Share }
         'compare' {

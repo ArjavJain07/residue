@@ -96,6 +96,14 @@ try {
         Press (Find-Button 'Compare now'); Wait-Page ResultPage
         Same (Get-ChildItem "$temp\snapshots\*-after.json" | Get-Content -Raw | ConvertFrom-Json).installer.file "it's a setup.cmd"
     }
+    Test 'app: checks the PC as it is' {
+        Show-Home; $before = $script:Ui.SavedList.Children.Count; True ($script:Ui.CheckText.Text -match 'about a minute'); Press $script:Ui.CheckButton; Same $script:Page 'BusyPage'; Wait-Page ResultPage 240
+        $text = @(Get-AllText $script:Ui.ResultList); Same $text[0] "What's on this PC"; Save-Picture '9-check'
+        $script:Ui.ResultScroll.ScrollToEnd(); Save-Picture '9-check-end'
+        $script:Ui.ResultList.Children | Where-Object { $_ -is [Windows.Controls.Border] } | Select-Object -Last 1 | ForEach-Object { $_.Child.Children[0].IsChecked = $true }
+        True (@(Get-AllText $script:Ui.ResultList).Count -gt $text.Count) 'opening a list shows nothing'
+        Press $script:Ui.BackButton; Wait-Page HomePage; True ($script:Ui.CheckText.Text -match 'Last check'); Same $script:Ui.SavedList.Children.Count $before
+    }
     Test 'app: shows findings with details, and odd names as plain text' {
         $snap = { param($items) [pscustomobject]@{ format = 'residue-snapshot-1'; taken = '10:00'; admin = $true; areas = @($Areas.Keys); unread = [pscustomobject]@{}; skipped = [pscustomobject]@{}; items = @($items); installer = [pscustomobject]@{ file = 'FreeVideoConverter-setup.exe'; product = 'Free Video Converter'; company = ''; signer = '' } } | ConvertTo-Json -Depth 6 | ConvertFrom-Json }
         $items = @((New-Entry task '\VideoConverter\Sync' 'VideoConverter\Sync' @{ command = 'powershell.exe -WindowStyle Hidden -File C:\Users\Public\sync.ps1'; hidden = $true; triggers = 'Logon' }),

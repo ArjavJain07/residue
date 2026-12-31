@@ -18,6 +18,8 @@ Open **Residue App** in the extracted folder and choose an installer. Residue do
 
 Windows may warn you, because Residue comes from the internet and isn't digitally signed. Both the window and the tool behind it are scripts you can read before you open them.
 
+**Nothing to install?** Choose **Check my PC**. Residue explains what starts by itself or weakens protection right now, with anything unusual at the top. The next check also shows what is new since the last one.
+
 ### With commands
 
 Open PowerShell in the extracted folder, and give Residue the installer you want to run:
@@ -41,6 +43,16 @@ For well-known names, such as Windows' own `BITS` service, Residue adds a short 
 To see everything, open PowerShell as administrator first. Without it, Residue can't read antivirus exceptions and tells you so. The installer then starts with administrator rights, too.
 
 For an app from the Microsoft Store, or anything else that isn't an installer file, do it in two steps. Run `.\residue.cmd before`, make your change, then run `.\residue.cmd after`.
+
+### Check your PC as it is
+
+```powershell
+.\residue.cmd check
+```
+
+It takes a minute or two. "Look closely" is for strong warning signs, such as a program that runs from a temporary folder, or several mild ones together. "Worth knowing" is for a single mild sign that many honest programs show, too, such as a missing signature. Everything else is counted, and the report has all the names. Residue verifies the parts of Windows by their signature, not by their name.
+
+An empty "Look closely" list isn't proof that a PC is clean.
 
 ### After you uninstall it
 
@@ -79,10 +91,11 @@ You get a text file you can paste into a forum or an [issue](https://github.com/
 
 - `.\residue.cmd after -Json` and `.\residue.cmd compare a.json b.json -Json` print structured results for scripts.
 - `.\residue.cmd leftovers -Name NAME -Json` compares three states: before the install, after it, and now.
+- `.\residue.cmd check -Json` prints the check for scripts, so you can compare many PCs or run it on a schedule.
 - `.\residue.cmd show` lists the current state without comparing.
 - `.\residue.cmd watch setup.exe "/S" -Json` passes options to the installer and doesn't wait for a key press. It waits only for the installer's own process, not for others it may leave running.
 - `-Deep` fingerprints whole files. The default looks at size, date, and the first and last 64 KB, which is much faster but can miss a careful forgery.
-- `-Share` with `watch`, `after`, `leftovers` or `compare` also makes the copy for sharing.
+- `-Share` with `watch`, `check`, `after`, `leftovers` or `compare` also makes the copy for sharing.
 - `-Name` keeps several baselines apart, and `-Folder` stores them elsewhere, for example outside a test virtual machine.
 - Findings carry MITRE ATT&CK technique IDs, and new or changed programs are checked for a valid signature.
 - All the work happens in one readable script, [residue.ps1](residue.ps1), for Windows PowerShell 5.1 and PowerShell 7. The window is [app.ps1](app.ps1).

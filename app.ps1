@@ -65,6 +65,10 @@ $Xaml = @'
         <Button x:Name="ChooseButton" Style="{StaticResource MainButton}" HorizontalAlignment="Center" Content="Choose an installer"/>
         <TextBlock x:Name="DropHint" Style="{StaticResource Soft}" HorizontalAlignment="Center" Margin="0,12,0,0" Text="or drop one here (.exe, .msi, .bat or .cmd)"/>
       </StackPanel></Border>
+      <Border BorderBrush="{DynamicResource Line}" Background="{DynamicResource Panel}" BorderThickness="1" CornerRadius="8" Margin="0,4,0,10" Padding="18,14"><DockPanel>
+        <Button x:Name="CheckButton" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="16,0,0,0" Content="Check my PC"/>
+        <StackPanel><TextBlock FontWeight="SemiBold" Text="Nothing to install?"/><TextBlock x:Name="CheckText" Style="{StaticResource Soft}"/></StackPanel>
+      </DockPanel></Border>
       <Button x:Name="ManualButton" Style="{StaticResource LinkButton}" HorizontalAlignment="Left" Content="Checking something else, such as a Microsoft Store app?"/>
       <StackPanel x:Name="AdminBox" Margin="6,8,0,0"><TextBlock Style="{StaticResource Soft}" Text="Residue can't see antivirus exceptions unless it runs as administrator. Everything else works. As administrator, the installer also starts with those rights."/>
         <Button x:Name="AdminButton" Style="{StaticResource LinkButton}" HorizontalAlignment="Left" Margin="-6,2,0,0" Content="Restart as administrator"/></StackPanel>
@@ -186,6 +190,8 @@ function Show-Home {
         [void]$text.Children.Add((New-Text "$($s.date.ToString('g'))$(if (-not $s.done) { ', not finished' })" 'Soft'))
         [void]$list.Children.Add($panel)
     }
+    $last = Get-Item -LiteralPath (Join-Path $Folder 'last-check.json') -ErrorAction SilentlyContinue
+    $script:Ui.CheckText.Text = "See what starts by itself and what looks unusual.$(if ($last) { " Last check: $($last.LastWriteTime.ToString('g'))." } else { ' It takes about a minute.' })"
     Show-Page HomePage
 }
 
@@ -260,6 +266,13 @@ function Open-Saved([string]$id) {
         [pscustomobject]@{ result = $result; report = $report }
     } $id $ShowResult
 }
+function Start-Check {
+    Start-Work 'Checking your PC' {
+        $result = Get-Check
+        $report = Join-Path $Folder 'check-report.html'; Save-Text $report (ConvertTo-Report $result)
+        [pscustomobject]@{ result = $result; report = $report }
+    } $null $ShowResult
+}
 function Open-Leftovers([string]$id) {
     Start-Work 'Looking for leftovers' {
         param($n)
@@ -314,20 +327,21 @@ function Show-Result($result, [string]$report) {
     $script:Report = $report; $script:Result = $result
     $list = $script:Ui.ResultList; $list.Children.Clear()
     $add = { param($x) [void]$list.Children.Add($x) }
-    $left = $result.mode -eq 'leftovers'
+    $left = $result.mode -eq 'leftovers'; $check = $result.mode -eq 'check'
     $program = $(if ($result.program) { $result.program } else { 'the install' })
-    & $add (New-Text $(if ($left) { "What $program left behind" } elseif ($result.program) { "What changed with $program" } else { 'What changed' }) 'H1')
-    if ($left) { & $add (New-Text "If you haven't restarted since uninstalling, do that and check again. Another program may need some of these, so remove only what you understand." 'Soft') }
+    & $add (New-Text $(if ($check) { "What's on this PC" } elseif ($left) { "What $program left behind" } elseif ($result.program) { "What changed with $program" } else { 'What changed' }) 'H1')
+    if ($check) { & $add (New-Text (Get-CheckIntro $result)) }
+    elseif ($left) { & $add (New-Text "If you haven't restarted since uninstalling, do that and check again. Another program may need some of these, so remove only what you understand." 'Soft') }
     else { & $add (New-Text "This shows changes. It can't tell whether something is malware. If you don't recognise something, look up its name before you act." 'Soft') }
     foreach ($w in $result.warnings) { & $add (New-Text $w '' 'Notice' '0,8,0,0') }
     if (-not @($result.findings).Count) { & $add (New-Text (Get-NothingText $result) 'H2') }
-    $color = @{ high = 'High'; notice = 'Notice'; info = 'Info'; other = 'Info' }
+    $color = @{ high = 'High'; notice = 'Notice'; info = 'Info'; other = 'Info'; new = 'Info' }
     foreach ($g in Get-Groups $result) {
         & $add (New-Text "$($g.title) ($($g.findings.Count))" 'H2' $color[$g.key])
         if ($g.about) { & $add (New-Text $g.about 'Soft' '' '0,0,0,8') }
         foreach ($f in $g.findings) { & $add (New-Card $f $result.program $g.key) }
     }
-    if (-not $left) { & $add (New-Text "Planning to uninstall it later? Come back afterwards and choose What's left? on the start page." 'Soft' '' '0,16,0,0') }
+    if (-not $left -and -not $check) { & $add (New-Text "Planning to uninstall it later? Come back afterwards and choose What's left? on the start page." 'Soft' '' '0,16,0,0') }
     $script:Ui.ResultScroll.ScrollToTop()
     Show-Page ResultPage
 }
@@ -386,7 +400,7 @@ function New-Window {
         try { Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" $arguments -Verb RunAs; $script:Window.Close() } catch { }
     })
     $ui.StartButton.Add_Click({ Start-Install }); $ui.CancelButton.Add_Click({ Show-Home })
-    $ui.DoneButton.Add_Click({ Complete-Wait })
+    $ui.CheckButton.Add_Click({ Start-Check }); $ui.DoneButton.Add_Click({ Complete-Wait })
     $ui.MessageButton.Add_Click({ Show-Home }); $ui.BackButton.Add_Click({ Show-Home })
     $ui.ReportButton.Add_Click({ Invoke-Item -LiteralPath $script:Report })
     # Opens the copy as text, so that people read it before they post it.

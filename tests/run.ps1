@@ -409,6 +409,68 @@ try {
         True ((New-Result $s $s).warnings -match 'This is normal: Windows shows some of them only to administrators')
         $s.admin = $true; True ((New-Result $s $s).warnings -match 'could not be read: Background service\.$')
     }
+    $level = { param($item) @((New-Check (Snap $item)).findings | Where-Object { $_.change -ne 'list' } | ForEach-Object level) -join ' ' }
+    $hidden = { param($id, $command) New-Entry task $id $id.TrimStart('\') @{ command = $command; hidden = $true } }
+    Test 'check: hidden tasks of Windows itself are not pointed out' {
+        Same (& $level (& $hidden '\Microsoft\Windows\DiskDiagnostic\Resolver' '%windir%\system32\notepad.exe')) ''
+        Same (& $level (& $hidden '\Microsoft\Windows\Autochk\Proxy' '%windir%\system32\rundll32.exe /d shell32.dll,PerformAutochkOperations')) ''
+    }
+    Test 'check: a task that only pretends to belong to Windows is pointed out' {
+        [IO.File]::WriteAllText("$temp\evil.dll", 'x')
+        Same (& $level (& $hidden '\Microsoft\Windows\Fake\A' "%windir%\system32\rundll32.exe $temp\evil.dll,Run")) 'high'
+        Same (& $level (& $hidden '\Microsoft\Windows\Fake\B' '%windir%\system32\rundll32.exe shell32.dll,ShellExec_RunDLL C:\x\a.exe')) 'high'
+        Same (& $level (& $hidden '\Microsoft\Windows\Fake\C' 'powershell.exe -File C:\x\a.ps1')) 'high'
+        Same (& $level (& $hidden '\Microsoft\Windows\Fake\D' '%windir%\system32\notepad.exe C:\x\a.xml')) 'notice'
+        Same (& $level (& $hidden '\Microsoft\Windows\Fake\E' '%windir%\system32\notepad.exe; C:\x\a.exe')) 'notice'
+        Same (& $level (& $hidden '\Other\F' '%windir%\system32\notepad.exe')) 'notice'
+    }
+    Test 'check: the hidden task of a known updater is quiet only with the right signature' {
+        $task = { param($n, $by) $script:Signers["C:\n\u$n.exe"] = [pscustomobject]@{ state = 'valid'; name = $by }; & $hidden '\GoogleSystem\GoogleUpdater\Task1' "C:\n\u$n.exe" }
+        Same (& $level (& $task 1 'Google LLC')) ''; Same (& $level (& $task 2 'Fabrikam')) 'notice'
+    }
+    Test 'check: standard settings are quiet, changed ones are not' {
+        $w = 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        foreach ($c in @(@('Shell', 'explorer.exe', ''), @('Shell', 'explorer.exe, C:\x\a.exe', 'high'), @('Userinit', 'C:\Windows\system32\userinit.exe,', ''), @('Userinit', 'C:\Windows\system32\userinit.exe,C:\x\a.exe', 'high'),
+            @('BootExecute', 'autocheck autochk *', ''), @('Notification Packages', 'scecli evil', 'high'), @('AppInit_DLLs', 'a.dll', 'high'))) { Same (& $level (New-Entry hijack "$w\$($c[0])" $c[0] @{ value = $c[1]; where = $w })) $c[2] }
+        Same (& $level (New-Entry cert 'LocalMachine\x' 'Microsoft Root Certificate Authority' @{ thumbprint = '00112233445566778899AABBCCDDEEFF00112233' })) 'high'
+        Same (& $level (New-Entry cert 'LocalMachine\y' 'Microsoft Root Certificate Authority 2011' @{ thumbprint = '8F43288AD272F3103B6FB1428485EA3014C0BCFE' })) ''
+        Same (& $level (New-Entry wmi 'CommandLineEventConsumer\SCM Event Log Consumer' 'SCM Event Log Consumer' @{ kind = 'CommandLineEventConsumer'; command = 'a.exe' })) 'high'
+        Same (& $level (New-Entry defender 'Path\C:\Games\x' 'C:\Games\x' @{ kind = 'path' })) 'notice'
+        Same (& $level (New-Entry defender 'Path\C:\' 'C:\' @{ kind = 'path' })) 'high'
+        Same (& $level (New-Entry defender 'realtime' 'Real-time protection is turned off' @{ kind = 'setting' })) 'high'
+    }
+    Test 'check: certificates are listed once, and many unknown ones share a line' {
+        $cert = { param($store, $n) $t = '{0:X40}' -f $n; New-Entry cert "$store\$t" "Odd $n" @{ thumbprint = $t; store = $store } }
+        Same (& $level @((& $cert 'LocalMachine' 1), (& $cert 'CurrentUser' 1))) 'high'
+        $r = New-Check (Snap @(1..30 | ForEach-Object { & $cert 'LocalMachine' $_ }))
+        Same @($r.findings).Count 1; Same $r.findings[0].name '30 entries'; Same $r.findings[0].level 'high'
+    }
+    Test 'check: shows what is new since the last one, once' {
+        $a = New-Entry startup 'a' 'Old' @{ command = $notepad }; $b = New-Entry startup 'b' 'Fresh' @{ command = $notepad }; $c = New-Entry program 'c' 'Gone' @{ version = '1' }
+        $b.detail.command = 'C:\x\fresh.exe'; $r = New-Check (Snap @($a, $b)) (Snap @($a, $c))
+        Same (($r.findings | ForEach-Object { "$($_.name)=$($_.status)" }) -join '; ') 'Fresh=new since the last check; Gone=gone since the last check; 1 entry=on this PC'
+        Same ((Get-Groups $r | ForEach-Object title) -join '; ') 'Since the last check; Everything else'
+        True ((Get-CheckIntro $r) -match 'Compared with the last check'); True ((Get-CheckIntro (New-Check (Snap $a))) -match 'This was the first check')
+    }
+    Test 'check: long lists are counted, readable in the report, and left out of the copy for sharing' {
+        $r = New-Check (Snap @(1..5 | ForEach-Object { New-Entry program "p$_" "Secret hobby $_" @{ version = '1' } }))
+        True ((ConvertTo-Report $r) -match 'Secret hobby 3'); $text = ConvertTo-ShareText $r
+        True ($text -match '5 entries' -and $text -notmatch 'Secret hobby')
+    }
+    Test 'signers: many at once give the same answer as one by one' {
+        $files = @(Get-ChildItem "$env:SystemRoot\System32\*.exe" | Select-Object -First 12 -ExpandProperty FullName) + $tool
+        foreach ($f in $files) { $script:Signers.Remove($f) }; Read-Signers $files
+        foreach ($f in $files) { $one = & $ReadSignature $f; Same "$($script:Signers[$f].state) $($script:Signers[$f].name)" "$($one.state) $($one.name)" }
+    }
+    Test 'this PC: a check works, and a second one compares' {
+        $r = & $tool check -Folder "$temp\check" -Json | Out-String | ConvertFrom-Json
+        Same $r.mode 'check'; Same $r.before ''
+        foreach ($f in $r.findings | Where-Object level -eq 'high') { Write-Host "      look closely: $($f.label) | $($f.name -replace [regex]::Escape($env:USERNAME), '[user]') | $($f.clues -join ' ')" }
+        True (@($r.findings | Where-Object change -eq 'list').Count -ge 6); True (@($r.findings | Where-Object { $_.change -ne 'list' }).Count -lt 60) 'too many single findings on an ordinary PC'
+        True (Test-Path "$temp\check\last-check.json")
+        $snapshot = Import-Snapshot "$temp\check\last-check.json"; True (@((New-Check $snapshot $snapshot).findings | Where-Object { $_.status -like '*since*' }).Count -eq 0)
+        [IO.File]::WriteAllText("$temp\check\last-check.json", 'broken')
+    }
     Test 'watch: refuses missing and unsuitable files before doing anything' {
         [IO.File]::WriteAllText("$temp\notes.txt", 'x')
         foreach ($c in @('', 'Name the installer'), @("$temp\none.exe", 'There is no file'), @("$temp\notes.txt", 'can start .exe')) {
