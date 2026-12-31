@@ -8,7 +8,19 @@ Residue only reads your system. It never changes, removes or uploads anything. T
 
 ## Use it
 
-You need Windows 10 or 11. There is nothing to install. Download the ZIP from the [latest release](https://github.com/ArjavJain07/residue/releases/latest) and extract it. Open PowerShell in the extracted folder, and give Residue the installer you want to run:
+You need Windows 10 or 11. There is nothing to install. Download the ZIP from the [latest release](https://github.com/ArjavJain07/residue/releases/latest) and extract it.
+
+### In a window
+
+Open **Residue App** in the extracted folder and choose an installer. Residue does the rest and shows you the result. Later, the start page can also show what a program left behind after you uninstalled it.
+
+![The Residue window with invented data. Under "Look closely" it explains a hidden scheduled task, how it is linked to Free Video Converter, and how to turn it off.](docs/app.png)
+
+Windows may warn you, because Residue comes from the internet and isn't digitally signed. Both the window and the tool behind it are scripts you can read before you open them.
+
+### With commands
+
+Open PowerShell in the extracted folder, and give Residue the installer you want to run:
 
 ```powershell
 .\residue.cmd watch C:\Users\you\Downloads\setup.exe
@@ -60,7 +72,7 @@ Use part of the installer's file name. Restart first, because some things are re
 - `-Deep` fingerprints whole files. The default looks at size, date, and the first and last 64 KB, which is much faster but can miss a careful forgery.
 - `-Name` keeps several baselines apart, and `-Folder` stores them elsewhere, for example outside a test virtual machine.
 - Findings carry MITRE ATT&CK technique IDs, and new or changed programs are checked for a valid signature.
-- Everything is one readable script, [residue.ps1](residue.ps1), for Windows PowerShell 5.1 and PowerShell 7.
+- All the work happens in one readable script, [residue.ps1](residue.ps1), for Windows PowerShell 5.1 and PowerShell 7. The window is [app.ps1](app.ps1).
 
 ## What it can't do
 

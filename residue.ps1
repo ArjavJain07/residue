@@ -41,7 +41,7 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.6.0'
+$ResidueVersion = '0.7.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -546,14 +546,23 @@ $Readers = [ordered]@{
     extension = 'Read-Extension'; explorer = 'Read-Explorer'; firewall = 'Read-Firewall'; path = 'Read-Path'; program = 'Read-Program'
 }
 
+# The window sets this to a shared table so it can show what is being read.
+$script:Progress = $null
+function Set-Progress([string]$area) {
+    if ($script:Progress) { $script:Progress.text = $Areas[$area].label; $script:Progress.done++; $script:Progress.total = $Readers.Count + 1 }
+}
+
 function New-Snapshot {
+    if ($script:Progress) { $script:Progress.done = 0 }
     $items = New-Object System.Collections.ArrayList
     $unread = [ordered]@{}
     $script:Skipped = @{}
     foreach ($area in $Readers.Keys) {
+        Set-Progress $area
         # An area counts only if all of it could be read, so a failure never looks like a removal.
         try { $found = @(& $Readers[$area]); $items.AddRange($found) } catch { $unread[$area] = $_.Exception.GetBaseException().Message }
     }
+    Set-Progress file
     try { $found = @(Read-File $items.ToArray()); $items.AddRange($found) } catch { $unread['file'] = $_.Exception.GetBaseException().Message }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     [pscustomobject]@{
@@ -1050,29 +1059,37 @@ $($sections -join "`n")
 
 function Write-Step([string]$text, [string]$color = 'Gray') { if (-not $Json) { Write-Clean $text $color } }
 
-function Save-Before {
+function Save-Before($installer = $null) {
     $file = Join-Path $Folder "$Name-before.json"
     if ((Test-Path -LiteralPath $file) -and -not $Force) {
         throw "A `"before`" snapshot called '$Name' already exists. Use -Force to replace it, or -Name to start another."
     }
     Write-Step 'Reading. This can take up to a minute.'
     $snapshot = New-Snapshot
+    # Kept here too, so the comparison can still be finished after a restart.
+    if ($installer) { $snapshot | Add-Member installer $installer }
     Save-Text $file (ConvertTo-Json $snapshot -Depth 6 -Compress)
     if (-not $Json) { Write-Unread $snapshot }
     Write-Step "Saved $($snapshot.items.Count) items." Green
     $snapshot
 }
 
-function Compare-WithNow($installer = $null) {
+function Get-Comparison {
     $before = Import-Snapshot (Join-Path $Folder "$Name-before.json")
     # Fingerprint the same way as last time, or they can't be compared.
     if (@($before.items | Where-Object { $_.area -eq 'file' -and $_.detail.fingerprint -like 'full:*' }).Count) { $script:Deep = $true }
     Write-Step 'Reading and comparing. This can take up to a minute.'
     $afterFile = Join-Path $Folder "$Name-after.json"
     $after = New-Snapshot
-    if ($installer) { $after | Add-Member installer $installer }
+    if ($before.PSObject.Properties['installer']) { $after | Add-Member installer $before.installer }
     Save-Text $afterFile (ConvertTo-Json $after -Depth 6 -Compress)
-    Publish-Result (New-Result $before (Import-Snapshot $afterFile))
+    New-Result $before (Import-Snapshot $afterFile)
+}
+
+# A new name every time, so an earlier result is never overwritten.
+function New-InstallName([string]$path) {
+    $base = [IO.Path]::GetFileNameWithoutExtension($path) -replace '[^A-Za-z0-9_-]+', '-'
+    $base.Substring(0, [Math]::Min(24, $base.Length)) + (Get-Date).ToString('-yyyyMMdd-HHmmss')
 }
 
 # Opens the installer the way a double-click does, so Windows shows its usual warnings and questions.
@@ -1100,11 +1117,7 @@ function Invoke-Watch {
     if (-not (Test-Path -LiteralPath $First -PathType Leaf)) { throw "There is no file at $First" }
     $installer = (Resolve-Path -LiteralPath $First).ProviderPath
     if ($installer -notmatch '\.(exe|msi|bat|cmd)$') { throw 'Residue can start .exe, .msi, .bat and .cmd files. For anything else, use before and after.' }
-    if (-not $NameGiven) {
-        # A new name every time, so an earlier result is never overwritten.
-        $base = [IO.Path]::GetFileNameWithoutExtension($installer) -replace '[^A-Za-z0-9_-]+', '-'
-        $script:Name = $base.Substring(0, [Math]::Min(24, $base.Length)) + (Get-Date).ToString('-yyyyMMdd-HHmmss')
-    }
+    if (-not $NameGiven) { $script:Name = New-InstallName $installer }
     $signer = Get-Signer $installer
     # Read now, because some installers delete themselves.
     $info = Get-InstallerInfo $installer
@@ -1112,7 +1125,7 @@ function Invoke-Watch {
     if ($signer.state -eq 'valid') { Write-Step "Signed by $($signer.name)" }
     else { Write-Step 'It has no valid signature, so Windows cannot confirm who made it.' Yellow }
     Write-Step 'It will really run. Residue shows what it changes but does not protect you from it.'
-    [void](Save-Before)
+    [void](Save-Before $info)
 
     Write-Step 'Starting the installer.'
     try { $process = Start-Installer $installer $Second }
@@ -1123,7 +1136,7 @@ function Invoke-Watch {
         [void](Read-Host 'Finish installing, then come back here and press Enter')
         if (Test-Running $process) { [void](Read-Host 'The installer still seems to be open. Close it and press Enter, or press Enter to compare anyway') }
     }
-    Compare-WithNow $info
+    Publish-Result (Get-Comparison)
     Write-Step "If you uninstall it later, see what it leaves behind: .\residue.cmd leftovers -Name $Name"
 }
 
@@ -1149,16 +1162,20 @@ function Select-Install {
     $wanted[0]
 }
 
-function Invoke-Leftovers {
-    $install = Select-Install
-    Write-Step "Checking what is left of: $install"
+function Get-Leftovers([string]$install) {
     $before = Import-Snapshot (Join-Path $Folder "$install-before.json")
     $after = Import-Snapshot (Join-Path $Folder "$install-after.json")
     if (@($before.items | Where-Object { $_.area -eq 'file' -and $_.detail.fingerprint -like 'full:*' }).Count) { $script:Deep = $true }
     Write-Step 'Reading and comparing. This can take up to a minute.'
     # Goes through JSON so that all three snapshots have the same form.
     $now = ConvertTo-Json (New-Snapshot) -Depth 6 -Compress | ConvertFrom-Json
-    Publish-Result (New-Leftovers $before $after $now) "$install-leftovers.html"
+    New-Leftovers $before $after $now
+}
+
+function Invoke-Leftovers {
+    $install = Select-Install
+    Write-Step "Checking what is left of: $install"
+    Publish-Result (Get-Leftovers $install) "$install-leftovers.html"
 }
 
 function Publish-Result($result, [string]$file = "$Name-report.html") {
@@ -1200,7 +1217,7 @@ function Invoke-Residue {
         }
         'after' {
             if (-not (Test-Path -LiteralPath $beforeFile)) { throw "There is no `"before`" snapshot called '$Name'. Run .\residue.cmd before first." }
-            Compare-WithNow
+            Publish-Result (Get-Comparison)
         }
         'leftovers' { Invoke-Leftovers }
         'compare' {

@@ -1,9 +1,12 @@
 # Contributing to Residue
 
+`residue.ps1` does all the reading, comparing and explaining. `app.ps1` is only the window on top of it, so new checks appear there without extra work.
+
 Run the tests with the PowerShell that comes with Windows. No modules are needed.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests\run.ps1
+powershell -ExecutionPolicy Bypass -STA -File tests\app.ps1
 ```
 
 `-Live` also adds a startup entry, a scheduled task and a hosts line for a moment, then removes them. Use it only on a throwaway machine. It runs automatically for every pull request.
@@ -23,5 +26,5 @@ If something can't be read, let the error through, or call `Add-Skipped` when on
 - Residue only reads the system. It never fixes or deletes anything for people.
 - No network requests and no dependencies.
 - Write for someone who has never opened Task Scheduler. Say what a thing is before saying it can be risky, and don't call something malicious.
-- Keep `residue.ps1` in plain ASCII, because Windows PowerShell misreads other characters without a marker.
+- Keep the scripts in plain ASCII, because Windows PowerShell misreads other characters without a marker.
 - Never commit a real snapshot. Use `docs/make-example.ps1` for examples.
