@@ -4,27 +4,25 @@
 
 Installers do more than copy files. They can add startup programs, background services, scheduled tasks, firewall openings, browser extensions, even antivirus exceptions. Residue takes a snapshot before and after, then explains every difference: what it is, why it matters and how to undo it.
 
-It only reads. It never changes, removes or uploads anything.
+Residue only reads your system. It never changes, removes or uploads anything. The only thing it starts is the installer you choose.
 
 ## Use it
 
-You need Windows 10 or 11. There is nothing to install. Download this repository, open PowerShell in its folder, and run:
+You need Windows 10 or 11. There is nothing to install. Download this repository, open PowerShell in its folder, and give Residue the installer you want to run:
 
 ```powershell
-.\residue before
+.\residue watch C:\Users\you\Downloads\setup.exe
 ```
 
-Install your program. Then run:
-
-```powershell
-.\residue after
-```
+Residue takes a snapshot and starts the installer. Finish installing, return to PowerShell and press Enter.
 
 A report opens in your browser. This one is [made from invented data](docs/example-report.html):
 
 ![Example report. Under "Look closely": a hidden scheduled task that runs a PowerShell script from a shared folder, and an antivirus exception for C:\\Users\\Public. Each has an explanation and steps to undo it. Under "Worth knowing": a startup program, a changed service and a firewall opening.](docs/example-report.png)
 
-To see everything, run both steps as administrator. Without it, Residue can't read antivirus exceptions and tells you so.
+To see everything, open PowerShell as administrator first. Without it, Residue can't read antivirus exceptions and tells you so. The installer then starts with administrator rights, too.
+
+For an app from the Microsoft Store, or anything else that isn't an installer file, do it in two steps. Run `.\residue before`, make your change, then run `.\residue after`.
 
 ## What it checks
 
@@ -41,6 +39,7 @@ To see everything, run both steps as administrator. Without it, Residue can't re
 
 - `.\residue after -Json` and `.\residue compare a.json b.json -Json` print structured results for scripts.
 - `.\residue show` lists the current state without comparing.
+- `.\residue watch setup.exe "/S" -Json` passes options to the installer and doesn't wait for a key press. It waits only for the installer's own process, not for others it may leave running.
 - `-Name` keeps several baselines apart, and `-Folder` stores them elsewhere, for example outside a test virtual machine.
 - Findings carry MITRE ATT&CK technique IDs, and new or changed programs are checked for a valid signature.
 - Everything is one readable script, [residue.ps1](residue.ps1), for Windows PowerShell 5.1 and PowerShell 7.

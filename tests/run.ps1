@@ -151,6 +151,26 @@ try {
         Same @(Compare-Snapshot $copy $copy).Count 0
         Same @($s.items | Group-Object { "$($_.area)|$($_.id)" } | Where-Object { $_.Count -gt 1 -and $_.Name -notlike 'path|*' }).Count 0
     }
+    Test 'watch: refuses missing and unsuitable files before doing anything' {
+        [IO.File]::WriteAllText("$temp\notes.txt", 'x')
+        foreach ($c in @('', 'Name the installer'), @("$temp\none.exe", 'There is no file'), @("$temp\notes.txt", 'can start .exe')) {
+            $out = & $tool watch $c[0] -Folder "$temp\w" -NoPrompt 6>&1 | Out-String
+            True ($out -match $c[1]) $out
+        }
+        True (-not (Test-Path "$temp\w")) 'a snapshot was saved'
+    }
+    Test 'watch: runs an installer with an awkward name and compares' {
+        $dir = "$temp\My Apps & [1]"
+        [void][IO.Directory]::CreateDirectory($dir)
+        $change = if ($Live) { "reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v ResidueWatch /d notepad.exe /f`r`n" } else { '' }
+        [IO.File]::WriteAllText("$dir\it's a setup.cmd", "@echo off`r`n>ran.txt echo %1`r`n$change")
+        try { $r = & $tool watch "$dir\it's a setup.cmd" /quiet -Folder "$temp\w" -Json | Out-String | ConvertFrom-Json }
+        finally { if ($Live) { Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' ResidueWatch -ErrorAction SilentlyContinue } }
+        Same ([IO.File]::ReadAllText("$dir\ran.txt").Trim()) '/quiet'
+        Same $r.format 'residue-result-1'
+        Same @(Get-ChildItem "$temp\w" -Filter 'it-s-a-setup-*-before.json').Count 1
+        if ($Live) { True (@($r.findings | Where-Object { $_.change -eq 'added' -and $_.name -eq 'ResidueWatch' }).Count) 'change not found' }
+    }
     if ($Live) {
         Test 'live: real changes are found' {
             $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"; $saved = [IO.File]::ReadAllBytes($hosts)

@@ -2,12 +2,14 @@
 .SYNOPSIS
     Shows what a program really changed on your Windows PC, in plain words.
 .DESCRIPTION
+    residue watch FILE    Do everything in one go: snapshot, start the installer, compare, open a report.
     residue before        Take a snapshot before you install something.
     residue after         Take another one, compare them and open a report.
     residue show          List everything that starts by itself or weakens protection right now.
     residue compare A B   Compare two snapshot files.
 
     Residue only reads. It never changes, removes or uploads anything.
+    "watch" also starts the installer you name, exactly as if you had opened it yourself.
 .PARAMETER Name
     Keeps several comparisons apart, for example: residue before -Name vpn
 .PARAMETER Folder
@@ -16,23 +18,27 @@
     Print the result as JSON instead of text, and don't open a report.
 .PARAMETER NoOpen
     Save the report without opening it.
+.PARAMETER NoPrompt
+    With watch: compare as soon as the installer's own process ends, without asking. -Json does the same.
 .PARAMETER Force
     Replace an existing "before" snapshot.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][ValidateSet('before', 'after', 'show', 'compare', 'help')][string]$Command = 'help',
+    [Parameter(Position = 0)][ValidateSet('watch', 'before', 'after', 'show', 'compare', 'help')][string]$Command = 'help',
     [Parameter(Position = 1)][string]$First,
     [Parameter(Position = 2)][string]$Second,
     [ValidatePattern('^[A-Za-z0-9_-]{1,40}$')][string]$Name = 'default',
     [string]$Folder,
     [switch]$Json,
     [switch]$NoOpen,
+    [switch]$NoPrompt,
     [switch]$Force
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.1.0'
+$ResidueVersion = '0.2.0'
+$NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
 # ---------------------------------------------------------------- What each area means
@@ -670,6 +676,78 @@ $($sections -join "`n")
 
 # ---------------------------------------------------------------- Commands
 
+function Write-Step([string]$text, [string]$color = 'Gray') { if (-not $Json) { Write-Clean $text $color } }
+
+function Save-Before {
+    $file = Join-Path $Folder "$Name-before.json"
+    if ((Test-Path -LiteralPath $file) -and -not $Force) {
+        throw "A `"before`" snapshot called '$Name' already exists. Use -Force to replace it, or -Name to start another."
+    }
+    Write-Step 'Reading. This takes a few seconds.'
+    $snapshot = New-Snapshot
+    Save-Text $file (ConvertTo-Json $snapshot -Depth 6 -Compress)
+    if (-not $Json) { Write-Unread $snapshot }
+    Write-Step "Saved $($snapshot.items.Count) items." Green
+    $snapshot
+}
+
+function Compare-WithNow {
+    $before = Import-Snapshot (Join-Path $Folder "$Name-before.json")
+    Write-Step 'Reading and comparing. This takes a few seconds.'
+    $afterFile = Join-Path $Folder "$Name-after.json"
+    Save-Text $afterFile (ConvertTo-Json (New-Snapshot) -Depth 6 -Compress)
+    Publish-Result (New-Result $before (Import-Snapshot $afterFile))
+}
+
+# Opens the installer the way a double-click does, so Windows shows its usual warnings and questions.
+function Start-Installer([string]$path, [string]$arguments) {
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    if ([IO.Path]::GetExtension($path) -eq '.msi') {
+        $start.FileName = "$env:SystemRoot\System32\msiexec.exe"
+        $start.Arguments = "/i `"$path`" $arguments".Trim()
+    } else {
+        $start.FileName = $path
+        $start.Arguments = $arguments
+    }
+    $start.WorkingDirectory = [IO.Path]::GetDirectoryName($path)
+    $start.UseShellExecute = $true
+    [System.Diagnostics.Process]::Start($start)
+}
+
+function Test-Running($process) {
+    # An installer with administrator rights may refuse to say. The person at the keyboard decides then.
+    try { $process -and -not $process.HasExited } catch { $false }
+}
+
+function Invoke-Watch {
+    if (-not $First) { throw 'Name the installer: .\residue watch C:\Users\you\Downloads\setup.exe' }
+    if (-not (Test-Path -LiteralPath $First -PathType Leaf)) { throw "There is no file at $First" }
+    $installer = (Resolve-Path -LiteralPath $First).ProviderPath
+    if ($installer -notmatch '\.(exe|msi|bat|cmd)$') { throw 'Residue can start .exe, .msi, .bat and .cmd files. For anything else, use before and after.' }
+    if (-not $NameGiven) {
+        # A new name every time, so an earlier result is never overwritten.
+        $base = [IO.Path]::GetFileNameWithoutExtension($installer) -replace '[^A-Za-z0-9_-]+', '-'
+        $script:Name = $base.Substring(0, [Math]::Min(24, $base.Length)) + (Get-Date).ToString('-yyyyMMdd-HHmmss')
+    }
+    $signer = Get-Signer $installer
+    Write-Step "Installer: $installer" White
+    if ($signer.state -eq 'valid') { Write-Step "Signed by $($signer.name)" }
+    else { Write-Step 'It has no valid signature, so Windows cannot confirm who made it.' Yellow }
+    Write-Step 'It will really run. Residue shows what it changes but does not protect you from it.'
+    [void](Save-Before)
+
+    Write-Step 'Starting the installer.'
+    try { $process = Start-Installer $installer $Second }
+    catch { throw "The installer did not start, so there is nothing to compare. $($_.Exception.GetBaseException().Message)" }
+
+    if ($Json -or $NoPrompt) { if ($process) { $process.WaitForExit() } }
+    else {
+        [void](Read-Host 'Finish installing, then come back here and press Enter')
+        if (Test-Running $process) { [void](Read-Host 'The installer still seems to be open. Close it and press Enter, or press Enter to compare anyway') }
+    }
+    Compare-WithNow
+}
+
 function Publish-Result($result) {
     if ($Json) { ConvertTo-Json $result -Depth 8; return }
     Write-Result $result
@@ -689,32 +767,25 @@ function Invoke-Residue {
         'help' {
             Write-Host 'Residue shows what a program really changed on your PC. It only reads.'
             Write-Host ''
+            Write-Host '  .\residue watch FILE    do it all: snapshot, start the installer FILE, compare'
+            Write-Host ''
+            Write-Host '  Or step by step:'
             Write-Host '  .\residue before        take a snapshot, then install your program'
             Write-Host '  .\residue after         compare, and open the report'
             Write-Host '  .\residue show          list what starts by itself or weakens protection now'
             Write-Host '  .\residue compare A B   compare two snapshot files'
             Write-Host ''
-            Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -Force'
+            Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -NoPrompt   -Force'
         }
+        'watch' { Invoke-Watch }
         'before' {
-            if ((Test-Path -LiteralPath $beforeFile) -and -not $Force) {
-                throw "A `"before`" snapshot called '$Name' already exists. Use -Force to replace it, or -Name to start another."
-            }
-            Write-Host 'Reading. This takes a few seconds.'
-            $snapshot = New-Snapshot
-            Save-Text $beforeFile (ConvertTo-Json $snapshot -Depth 6 -Compress)
-            Write-Unread $snapshot
-            Write-Host "Saved $($snapshot.items.Count) items." -ForegroundColor Green
+            $snapshot = Save-Before
             Write-Host "Now install your program, then run: .\residue after$(if ($Name -ne 'default') { " -Name $Name" })"
             if (-not $snapshot.admin) { Write-Host 'Tip: to see everything, run both steps as administrator.' }
         }
         'after' {
             if (-not (Test-Path -LiteralPath $beforeFile)) { throw "There is no `"before`" snapshot called '$Name'. Run .\residue before first." }
-            $before = Import-Snapshot $beforeFile
-            if (-not $Json) { Write-Host 'Reading and comparing. This takes a few seconds.' }
-            $afterFile = Join-Path $Folder "$Name-after.json"
-            Save-Text $afterFile (ConvertTo-Json (New-Snapshot) -Depth 6 -Compress)
-            Publish-Result (New-Result $before (Import-Snapshot $afterFile))
+            Compare-WithNow
         }
         'compare' {
             if (-not $First -or -not $Second) { throw 'Give two snapshot files: .\residue compare before.json after.json' }
