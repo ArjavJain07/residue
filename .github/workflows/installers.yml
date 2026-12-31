@@ -1,0 +1,27 @@
+name: Real installers
+on:
+  push:
+    branches: [installer-test]
+permissions:
+  contents: read
+jobs:
+  install:
+    name: ${{ matrix.file }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { file: 7z2409-x64.msi, options: /qn, url: "https://www.7-zip.org/a/7z2409-x64.msi" }
+          - { file: npp.8.7.1.Installer.x64.exe, options: /S, url: "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.1/npp.8.7.1.Installer.x64.exe" }
+          - { file: SteamSetup.exe, options: /S, url: "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe" }
+          - { file: vlc-3.0.21-win64.exe, options: /S, url: "https://download.videolan.org/pub/videolan/vlc/3.0.21/win64/vlc-3.0.21-win64.exe" }
+          - { file: BraveBrowserStandaloneSilentSetup.exe, options: "", url: "https://github.com/brave/brave-browser/releases/latest/download/BraveBrowserStandaloneSilentSetup.exe" }
+          - { file: tailscale-setup-latest-amd64.msi, options: /qn, url: "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: ./tests/installer.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -Options '${{ matrix.options }}'
