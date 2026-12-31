@@ -881,7 +881,7 @@ function Save-Before {
     if ((Test-Path -LiteralPath $file) -and -not $Force) {
         throw "A `"before`" snapshot called '$Name' already exists. Use -Force to replace it, or -Name to start another."
     }
-    Write-Step 'Reading. This takes a few seconds.'
+    Write-Step 'Reading. This can take up to a minute.'
     $snapshot = New-Snapshot
     Save-Text $file (ConvertTo-Json $snapshot -Depth 6 -Compress)
     if (-not $Json) { Write-Unread $snapshot }
@@ -893,7 +893,7 @@ function Compare-WithNow($installer = $null) {
     $before = Import-Snapshot (Join-Path $Folder "$Name-before.json")
     # Fingerprint the same way as last time, or they can't be compared.
     if (@($before.items | Where-Object { $_.area -eq 'file' -and $_.detail.fingerprint -like 'full:*' }).Count) { $script:Deep = $true }
-    Write-Step 'Reading and comparing. This takes a few seconds.'
+    Write-Step 'Reading and comparing. This can take up to a minute.'
     $afterFile = Join-Path $Folder "$Name-after.json"
     $after = New-Snapshot
     if ($installer) { $after | Add-Member installer $installer }
