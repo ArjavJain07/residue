@@ -20,6 +20,8 @@
     Save the report without opening it.
 .PARAMETER NoPrompt
     With watch: compare as soon as the installer's own process ends, without asking. -Json does the same.
+.PARAMETER Deep
+    Fingerprint whole files instead of their size, date, start and end. Slower, but harder to fool.
 .PARAMETER Force
     Replace an existing "before" snapshot.
 #>
@@ -33,11 +35,12 @@ param(
     [switch]$Json,
     [switch]$NoOpen,
     [switch]$NoPrompt,
+    [switch]$Deep,
     [switch]$Force
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$ResidueVersion = '0.3.0'
+$ResidueVersion = '0.4.0'
 $NameGiven = $PSBoundParameters.ContainsKey('Name')
 if (-not $Folder) { $Folder = Join-Path $PSScriptRoot 'snapshots' }
 
@@ -61,6 +64,10 @@ $Areas = [ordered]@{
         what = 'Code that runs inside the core of Windows.'
         why  = 'Drivers have full control of the PC. Hardware, VPNs, antivirus and game anti-cheat install them. Little else should.'
         undo = 'Uninstall the program or device it belongs to. Do not delete driver files by hand.' }
+    file      = @{ level = 'notice'; label = 'File that runs by itself'; attack = 'T1554'
+        what = 'The file kept its name and place, but its contents are different now.'
+        why  = 'Updates do this all the time. Malware can do it too, because nothing new appears in any startup list.'
+        undo = 'If you did not expect an update, scan the file with your antivirus. Reinstalling its program from the official site restores the original.' }
     wmi       = @{ level = 'high'; label = 'Hidden event trigger (WMI)'; attack = 'T1546.003'
         what = 'An instruction stored inside Windows that runs when a chosen event happens.'
         why  = 'It appears in none of the usual startup lists, so attackers like it. Ordinary apps rarely need one.'
@@ -401,6 +408,66 @@ function Read-Program {
     }
 }
 
+# Every existing file named in a command: the program itself, and any script or library handed to it.
+function Get-FilesOf($item) {
+    $d = Get-Fields $item.detail
+    foreach ($text in $d['command'], $d['library'] | Where-Object { $_ -and $_ -notlike 'component *' }) {
+        Get-ProgramPath $text
+        $full = [Environment]::ExpandEnvironmentVariables($text)
+        foreach ($m in [regex]::Matches($full, '(?i)[A-Z]:\\[^"<>|:*?]+?\.(exe|dll|ps1|bat|cmd|vbs|js|hta)(?![\w.])')) { $m.Value }
+    }
+}
+
+function Get-Fingerprint([string]$path) {
+    $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        if ($Deep) { $kind = 'full'; $hash = $sha.ComputeHash($stream) }
+        else {
+            # Programs keep their build details at the start and their signature at the end.
+            $kind = 'quick'; $part = 64KB
+            $buffer = New-Object byte[] (2 * $part)
+            $size = $stream.Read($buffer, 0, $part)
+            if ($stream.Length -gt $part) {
+                [void]$stream.Seek([Math]::Max($part, $stream.Length - $part), 'Begin')
+                $size += $stream.Read($buffer, $size, $part)
+            }
+            $hash = $sha.ComputeHash($buffer, 0, $size)
+        }
+        "${kind}:" + [BitConverter]::ToString($hash).Replace('-', '').ToLower()
+    } finally { $stream.Dispose(); $sha.Dispose() }
+}
+
+function Read-File($items) {
+    $uses = [ordered]@{}
+    foreach ($item in $items | Where-Object { $RunsCode -contains $_.area }) {
+        foreach ($path in Get-FilesOf $item | Select-Object -Unique) {
+            if ($path -notmatch '^[A-Za-z]:\\' -or -not [IO.File]::Exists($path)) { continue }
+            $id = [IO.Path]::GetFullPath($path).ToLower()
+            if (-not $uses.Contains($id)) { $uses[$id] = New-Object System.Collections.ArrayList }
+            [void]$uses[$id].Add("$($item.name) ($($Areas[$item.area].label.ToLower()))")
+        }
+    }
+    foreach ($id in $uses.Keys) {
+        try {
+            $info = New-Object IO.FileInfo $id
+            $maker = ''
+            try { $maker = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 ([Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($id))).GetNameInfo('SimpleName', $false) } catch { $maker = '' }
+            $entry = New-Entry file $id $info.Name @{
+                command     = $id
+                size        = $info.Length
+                modified    = $info.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ss.fffffff')
+                version     = ([string][System.Diagnostics.FileVersionInfo]::GetVersionInfo($id).FileVersion).Trim()
+                maker       = $maker
+                fingerprint = Get-Fingerprint $id
+            }
+            $names = @($uses[$id] | Select-Object -First 5)
+            if ($uses[$id].Count -gt 5) { $names += "and $($uses[$id].Count - 5) more" }
+            $entry | Add-Member uses $names -PassThru
+        } catch { Add-Skipped file }
+    }
+}
+
 $Readers = [ordered]@{
     startup = 'Read-Startup'; task = 'Read-Task'; service = 'Read-Service'; wmi = 'Read-Wmi'; hijack = 'Read-Hijack'
     defender = 'Read-Defender'; cert = 'Read-Cert'; hosts = 'Read-Hosts'; proxy = 'Read-Proxy'; dns = 'Read-Dns'
@@ -415,6 +482,7 @@ function New-Snapshot {
         # An area counts only if all of it could be read, so a failure never looks like a removal.
         try { $found = @(& $Readers[$area]); $items.AddRange($found) } catch { $unread[$area] = $_.Exception.GetBaseException().Message }
     }
+    try { $found = @(Read-File $items.ToArray()); $items.AddRange($found) } catch { $unread['file'] = $_.Exception.GetBaseException().Message }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     [pscustomobject]@{
         format  = 'residue-snapshot-1'
@@ -448,6 +516,15 @@ function Get-Fields($detail) {
     $h
 }
 
+# Did the contents change? Fingerprints of different kinds can't be compared, so size and date decide then.
+function Test-Replaced($old, $new) {
+    $a = Get-Fields $old.detail; $b = Get-Fields $new.detail
+    $kindA = ($a['fingerprint'] -split ':')[0]; $kindB = ($b['fingerprint'] -split ':')[0]
+    if ($kindA -eq 'full' -and $kindB -eq 'full') { return $a['fingerprint'] -ne $b['fingerprint'] }
+    if ($kindA -eq $kindB -and $a['fingerprint'] -ne $b['fingerprint']) { return $true }
+    $a['size'] -ne $b['size'] -or $a['modified'] -ne $b['modified']
+}
+
 function Compare-Snapshot($before, $after) {
     $unread = @(foreach ($s in $before, $after) { foreach ($p in $s.unread.PSObject.Properties) { $p.Name } })
     # The driver list comes from the same place as the service list.
@@ -462,6 +539,8 @@ function Compare-Snapshot($before, $after) {
     $new = & $index $after
     foreach ($k in @(@($old.Keys) + @($new.Keys) | Sort-Object -Unique)) {
         $a = $old[$k]; $b = $new[$k]
+        # The entry that runs a file is reported by itself, so a file matters only when it was swapped.
+        if ($k -like 'file|*' -and -not ($a -and $b -and (Test-Replaced $a $b))) { continue }
         if (-not $a) { [pscustomobject]@{ change = 'added'; item = $b; fields = @() } }
         elseif (-not $b) { [pscustomobject]@{ change = 'removed'; item = $a; fields = @() } }
         else {
@@ -551,6 +630,22 @@ function Get-Clues($item) {
     }
 }
 
+# Tells a normal update from a swap that deserves attention.
+function Get-FileClues($change) {
+    $new = Get-Fields $change.item.detail
+    $old = Get-Fields $change.item.detail
+    foreach ($f in $change.fields) { $old[$f.field] = $f.before }
+    $signer = Get-Signer $new['command']
+    $maker = $(if ($signer.state -eq 'valid') { $signer.name } else { $new['maker'] })
+    if ($signer.state -eq 'bad') { "The new file's signature is not valid ($($signer.name))." }
+    elseif ($old['maker'] -and -not $maker) { "The old file was signed by $($old['maker'].TrimEnd('.')). The new one is not signed." }
+    elseif ($old['maker'] -and $maker -ne $old['maker']) { "The signature changed from $($old['maker'].TrimEnd('.')) to $($maker.TrimEnd('.'))." }
+    if ($signer.state -ne 'valid') {
+        if ($new['version'] -and $new['version'] -eq $old['version']) { 'The contents changed but the version number did not, which is unusual for an update.' }
+        if ($new['command'] -like "$env:SystemRoot\*" -and $signer.state -eq 'none') { 'It is in the Windows folder but is not signed.' }
+    }
+}
+
 # ---------------------------------------------------------------- Linking changes to the installer
 # Windows and other programs change things too. A link is a clue about where a change came from.
 # "No link" never lowers a finding's level, because unwanted software can use any name it likes.
@@ -596,7 +691,8 @@ function Get-Evidence($changes, $installer) {
             $folders += [pscustomobject]@{ path = $folder; name = $p.item.name }
         }
     }
-    if (-not $title -and $added.Count) { $title = $(if ($added.Count -eq 1) { $added[0].item.name } else { 'the new programs' }) }
+    # The name in the list of installed apps reads better than the installer's file name.
+    if ($added.Count -eq 1) { $title = $added[0].item.name } elseif (-not $title -and $added.Count) { $title = 'the new programs' }
     $phrases = @(foreach ($n in $names | Where-Object { $_ } | Select-Object -Unique) {
         $words = @(Get-Words $n)
         if ($words.Count) { [pscustomobject]@{ text = $n; words = $words; joined = $words -join '' } }
@@ -616,7 +712,7 @@ function Get-Link($item, [string]$publisher, $evidence) {
             if ($place.IndexOf("$($f.path)\", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return "It uses the folder of $($f.name)." }
         }
     }
-    if ($publisher -and $publisher -eq $evidence.signer) { return "Its file and the installer are both signed by $publisher." }
+    if ($publisher -and $publisher -eq $evidence.signer) { return "Its file and the installer are both signed by $($publisher.TrimEnd('.'))." }
     # Other ids are registry paths, whose own words (such as WOW6432Node) would match by accident.
     $short = $(if ('service', 'driver' -contains $item.area) { $item.id } else { '' })
     $words = @(Get-Words "$($item.name) $short $command")
@@ -634,7 +730,7 @@ function Add-Explanation($change, $evidence = $null) {
     $about = $Areas[$item.area]
     $clues = @(); $level = 'info'; $publisher = ''
     if ($change.change -ne 'removed') {
-        $clues = @(Get-Clues $item)
+        $clues = @($(if ($item.area -eq 'file') { Get-FileClues $change } else { Get-Clues $item }))
         $level = $(if ($clues.Count) { 'high' } else { $about.level })
         $command = Get-CommandOf $item
         $program = $(if ($command) { Get-ProgramPath $command } else { '' })
@@ -646,7 +742,8 @@ function Add-Explanation($change, $evidence = $null) {
     $link = $(if ($evidence -and $evidence.title) { Get-Link $item $publisher $evidence } else { '' })
     [pscustomobject]@{
         level = $level; link = $link; change = $change.change; area = $item.area; label = $about.label; name = $item.name; id = $item.id
-        publisher = [string]$publisher; detail = $item.detail; fields = $change.fields; clues = $clues
+        publisher = [string]$publisher; detail = $item.detail; fields = $change.fields
+        uses = @($(if ($item.PSObject.Properties['uses']) { $item.uses })); clues = $clues
         what = $about.what; why = $about.why; undo = $about.undo; attack = $about.attack
     }
 }
@@ -680,12 +777,14 @@ function New-Result($before, $after) {
 # ---------------------------------------------------------------- Showing
 
 # Splits findings into the groups people see. Anything to look at closely stays on top, linked or not.
+# So do new drivers: many programs bring one made by somebody else, and drivers control the whole PC.
+function Test-KeepInPlace($f) { $f.level -eq 'high' -or ($f.area -eq 'driver' -and $f.change -eq 'added') }
 function Get-Groups($result) {
     foreach ($level in $LevelNames.Keys) {
-        $group = @($result.findings | Where-Object { $_.level -eq $level -and ($level -eq 'high' -or -not $result.program -or $_.link) })
+        $group = @($result.findings | Where-Object { $_.level -eq $level -and ((Test-KeepInPlace $_) -or -not $result.program -or $_.link) })
         if ($group.Count) { [pscustomobject]@{ key = $level; title = $LevelNames[$level]; about = ''; findings = $group } }
     }
-    $rest = @($result.findings | Where-Object { $_.level -ne 'high' -and $result.program -and -not $_.link })
+    $rest = @($result.findings | Where-Object { -not (Test-KeepInPlace $_) -and $result.program -and -not $_.link })
     if ($rest.Count) {
         [pscustomobject]@{ key = 'other'; title = 'Changed at the same time'; findings = $rest
             about = "Nothing here clearly points to $($result.program). Windows, another program or an automatic update may have made these changes. A program can also use a different name, so give the list a quick look." }
@@ -693,6 +792,7 @@ function Get-Groups($result) {
 }
 
 function Get-Lines($f) {
+    if ($f.uses.Count) { "file: $((Get-Fields $f.detail)['command'])"; "used by: $($f.uses -join ', ')" }
     if ($f.change -eq 'changed') {
         foreach ($x in $f.fields) { "$($x.field): $(if ($x.before) { $x.before } else { '(nothing)' }) -> $(if ($x.after) { $x.after } else { '(nothing)' })" }
     } else {
@@ -716,7 +816,7 @@ function Write-Result($result) {
             Write-Clean "  $($f.label), $($f.change): $($f.name)" White
             if ($f.publisher) { Write-Clean "      signed by $($f.publisher)" }
             foreach ($c in $f.clues) { Write-Clean "      ! $c" $colors[$group.key] }
-            if ($group.key -eq 'high' -and $result.program -and -not $f.link) { Write-Clean "      no clear link to $($result.program)" }
+            if ($group.key -ne 'other' -and $result.program -and -not $f.link) { Write-Clean "      no clear link to $($result.program)" }
         }
     }
     Write-Host ''
@@ -738,7 +838,7 @@ function ConvertTo-Report($result) {
             if ($f.change -eq 'removed') { '<p>This was there before and is gone now.</p>' } else { "<p>$(& $e "$($f.what) $($f.why)")</p>" }
             "<pre>$(& $e ((Get-Lines $f) -join "`n"))</pre>"
             if ($f.link) { "<p><b>Link to $(& $e $result.program):</b> $(& $e $f.link)</p>" }
-            elseif ($group.key -eq 'high' -and $result.program) { "<p><b>Link to $(& $e $result.program):</b> none found. That doesn't make it harmless.</p>" }
+            elseif ($group.key -ne 'other' -and $result.program) { "<p><b>Link to $(& $e $result.program):</b> none found. That doesn't make it harmless.</p>" }
             if ($f.change -ne 'removed') { "<p><b>If you don't want it:</b> $(& $e $f.undo)</p>" }
             if ($f.attack) { "<p class=`"ref`">When attackers use this place, MITRE ATT&amp;CK calls it <a href=`"https://attack.mitre.org/techniques/$($f.attack.Replace('.', '/'))/`" rel=`"noreferrer`">$($f.attack)</a>.</p>" }
             '</div></details>'
@@ -791,6 +891,8 @@ function Save-Before {
 
 function Compare-WithNow($installer = $null) {
     $before = Import-Snapshot (Join-Path $Folder "$Name-before.json")
+    # Fingerprint the same way as last time, or they can't be compared.
+    if (@($before.items | Where-Object { $_.area -eq 'file' -and $_.detail.fingerprint -like 'full:*' }).Count) { $script:Deep = $true }
     Write-Step 'Reading and comparing. This takes a few seconds.'
     $afterFile = Join-Path $Folder "$Name-after.json"
     $after = New-Snapshot
@@ -877,7 +979,7 @@ function Invoke-Residue {
             Write-Host '  .\residue show          list what starts by itself or weakens protection now'
             Write-Host '  .\residue compare A B   compare two snapshot files'
             Write-Host ''
-            Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -NoPrompt   -Force'
+            Write-Host '  Options: -Name vpn   -Folder D:\reports   -Json   -NoOpen   -NoPrompt   -Deep   -Force'
         }
         'watch' { Invoke-Watch }
         'before' {
@@ -896,7 +998,7 @@ function Invoke-Residue {
         'show' {
             $snapshot = New-Snapshot
             if ($Json) { ConvertTo-Json $snapshot -Depth 6; return }
-            foreach ($area in $Areas.Keys) {
+            foreach ($area in $Areas.Keys | Where-Object { $_ -ne 'file' }) {
                 $group = @($snapshot.items | Where-Object area -eq $area | Sort-Object name)
                 if (-not $group.Count) { continue }
                 Write-Host ''

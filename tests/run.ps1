@@ -129,7 +129,7 @@ try {
         True ($html -match '&lt;img')
     }
     Test 'report: every area has an explanation and a valid level' {
-        foreach ($k in @($Readers.Keys) + 'driver') {
+        foreach ($k in @($Readers.Keys) + 'driver', 'file') {
             foreach ($p in 'label', 'what', 'why', 'undo') { True $Areas[$k][$p] "$k has no $p" }
             True ($LevelNames.Contains($Areas[$k].level))
         }
@@ -197,6 +197,53 @@ try {
     Test 'links: every finding appears in exactly one group' {
         $r = & $links @((New-Entry startup 's' 's' @{ command = $notepad }), (New-Entry path 'p' 'C:\q' @{ for = 'you' }), (New-Entry cert 'c' 'c' @{ store = 'x' }), (& $program 'Zed' 'Zed' '')) @{ file = 'zed.exe'; product = ''; company = ''; signer = '' }
         Same (@(Get-Groups $r | ForEach-Object findings).Count) $r.findings.Count
+    }
+    $swap = {
+        param($path, $write)
+        $entry = New-Entry startup 'x' 'My App' @{ command = "`"$path`" /start" }
+        $a = Snap (@($entry) + @(Read-File $entry)); & $write; $script:Signers = @{}
+        New-Result $a (Snap (@($entry) + @(Read-File $entry)))
+    }
+    Test 'files: a swapped file is found, also with the old size and date' {
+        $f = "$temp\app.cmd"; [IO.File]::WriteAllText($f, 'echo one'); $date = [IO.File]::GetLastWriteTimeUtc($f)
+        $r = & $swap $f { [IO.File]::WriteAllText($f, 'echo two'); [IO.File]::SetLastWriteTimeUtc($f, $date) }
+        Same "$($r.findings.Count) $($r.findings[0].area) $($r.findings[0].change)" '1 file changed'
+        Same $r.findings[0].uses[0] 'My App (starts when you sign in)'
+        True ((ConvertTo-Report $r) -match 'used by: My App')
+    }
+    Test 'files: an untouched file is not reported' { Same (& $swap $notepad { }).findings.Count 0 }
+    Test 'files: a change in the middle of a big file needs -Deep only if the date is forged' {
+        $f = "$temp\big.exe"; $bytes = New-Object byte[] 400000; [IO.File]::WriteAllBytes($f, $bytes); $date = [IO.File]::GetLastWriteTimeUtc($f)
+        $bytes[200000] = 1
+        Same (& $swap $f { [IO.File]::WriteAllBytes($f, $bytes); [IO.File]::SetLastWriteTimeUtc($f, $date.AddSeconds(5)) }).findings.Count 1
+        $bytes[200000] = 2
+        $script:Deep = $true
+        try { Same (& $swap $f { [IO.File]::WriteAllBytes($f, $bytes); [IO.File]::SetLastWriteTimeUtc($f, $date.AddSeconds(5)) }).findings.Count 1 } finally { $script:Deep = $false }
+    }
+    Test 'files: scripts and libraries inside commands are included' {
+        $f = "$temp\my job.ps1"; [IO.File]::WriteAllText($f, '1')
+        $found = @(Read-File (New-Entry task 't' 't' @{ command = "powershell.exe -File `"$f`"" }), (New-Entry service 's' 's' @{ command = '%SystemRoot%\System32\svchost.exe -k x'; library = '%SystemRoot%\System32\shell32.dll' }))
+        Same (($found | ForEach-Object name | Sort-Object) -join ' ') 'my job.ps1 powershell.exe shell32.dll svchost.exe'
+    }
+    Test 'files: clues tell an update from a suspicious swap' {
+        $clues = {
+            param($old, $new)
+            $x = New-Entry file 'c:\a\b.exe' 'b.exe' (@{ command = 'c:\a\b.exe'; size = 1; modified = 'x'; fingerprint = 'quick:1' } + $old)
+            $y = New-Entry file 'c:\a\b.exe' 'b.exe' (@{ command = 'c:\a\b.exe'; size = 2; modified = 'y'; fingerprint = 'quick:2' } + $new)
+            (New-Result (Snap $x) (Snap $y)).findings[0]
+        }
+        Same (& $clues @{ maker = 'Contoso'; version = '1.0' } @{ maker = 'Contoso'; version = '1.1' }).level 'notice'
+        $f = & $clues @{ maker = 'Contoso'; version = '1.0' } @{ maker = ''; version = '1.0' }
+        Same $f.level 'high'; Same $f.clues.Count 2
+        True ((& $clues @{ maker = 'Contoso'; version = '1' } @{ maker = 'Fabrikam'; version = '2' }).clues[0] -match 'from Contoso to Fabrikam')
+    }
+    Test 'files: snapshots from older versions still compare' {
+        $e = New-Entry startup 'x' 'x' @{ command = $notepad }
+        Same (New-Result (Snap $e) (Snap (@($e) + @(Read-File $e)))).findings.Count 0
+    }
+    Test 'links: a new driver without a link keeps its place' {
+        $r = & $links @(New-Entry driver 'wintun' 'wintun' @{ command = 'C:\x\w.sys' }) @{ file = 'vpn.msi'; product = 'Contoso VPN'; company = ''; signer = '' }
+        Same ((Get-Groups $r | ForEach-Object key) -join ' ') 'notice'
     }
     Test 'watch: refuses missing and unsuitable files before doing anything' {
         [IO.File]::WriteAllText("$temp\notes.txt", 'x')

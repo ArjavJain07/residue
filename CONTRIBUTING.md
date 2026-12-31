@@ -8,6 +8,8 @@ powershell -ExecutionPolicy Bypass -File tests\run.ps1
 
 `-Live` also adds a startup entry, a scheduled task and a hosts line for a moment, then removes them. Use it only on a throwaway machine. It runs automatically for every pull request.
 
+To try real installers on GitHub's temporary machines, start the **Real installers** workflow from the Actions tab.
+
 ## Add a place to check
 
 1. Write a `Read-Something` function in `residue.ps1` that returns `New-Entry area id name @{ details }`. The `id` must stay the same between two runs.

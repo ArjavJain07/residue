@@ -1,5 +1,7 @@
+# Really installs programs, so it runs only by hand or on the installer-test branch.
 name: Real installers
 on:
+  workflow_dispatch:
   push:
     branches: [installer-test]
 permissions:

@@ -31,6 +31,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 | Place | Examples |
 |-------|----------|
 | Things that start by themselves | Startup entries, scheduled tasks, services, drivers, WMI event triggers |
+| Swapped files | A program, script or library that runs by itself and now has different contents |
 | Windows start-up settings | Winlogon, AppInit, debugger replacements, LSA packages, BootExecute |
 | Protection | Defender exceptions and real-time protection, firewall openings, trusted root certificates |
 | Network | Hosts file, proxy, DNS servers |
@@ -42,6 +43,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 - `.\residue after -Json` and `.\residue compare a.json b.json -Json` print structured results for scripts.
 - `.\residue show` lists the current state without comparing.
 - `.\residue watch setup.exe "/S" -Json` passes options to the installer and doesn't wait for a key press. It waits only for the installer's own process, not for others it may leave running.
+- `-Deep` fingerprints whole files. The default looks at size, date, and the first and last 64 KB, which is much faster but can miss a careful forgery.
 - `-Name` keeps several baselines apart, and `-Folder` stores them elsewhere, for example outside a test virtual machine.
 - Findings carry MITRE ATT&CK technique IDs, and new or changed programs are checked for a valid signature.
 - Everything is one readable script, [residue.ps1](residue.ps1), for Windows PowerShell 5.1 and PowerShell 7.
@@ -50,7 +52,7 @@ For an app from the Microsoft Store, or anything else that isn't an installer fi
 
 - **It doesn't decide what is malware.** "Look closely" means unusual, not bad. "Usually harmless" isn't a guarantee.
 - **It isn't a safe way to run something you distrust.** The program really runs. Use a virtual machine for that.
-- **It doesn't track ordinary files**, and it won't notice a program file being replaced if its settings stay the same.
+- **It doesn't track ordinary files.** It checks the files that run by themselves, not everything on the disk. Add-ons for File Explorer, such as extra right-click menu items, aren't checked yet.
 - **Malware with administrator rights can hide** from any tool that runs on the same PC.
 - **A link is a clue, not proof.** Names can be faked, and an honest program may use a name Residue doesn't recognise.
 
