@@ -43,19 +43,19 @@ Press $script:Ui.StartButton; Wait-Page WaitPage
 "installer open after $([int]$clock.Elapsed.TotalSeconds) s"
 
 # These installers give their Next, Install and Finish buttons number 1.
-$pages = @(); $end = (Get-Date).AddSeconds(150); $early = $false
+$titles = @(); $end = (Get-Date).AddSeconds(150); $early = $false
 while ((Test-Running $script:Process) -and (Get-Date) -lt $end) {
-    if (-not $early -and $pages.Count) {
+    if (-not $early -and $titles.Count) {
         # Coming back too early must give a warning, not a result.
         $early = $true; Press $script:Ui.DoneButton; Step
         "too early: $($script:Page), $($script:Ui.WaitNote.Text)"
         if ($script:Page -ne 'WaitPage') { throw 'no warning while the installer was open' }
     }
     $script:Process.Refresh()
-    if ($script:Process.MainWindowHandle -ne 0) { $pages += $script:Process.MainWindowTitle; [void][Native.Win]::PostMessage($script:Process.MainWindowHandle, 0x111, [IntPtr]1, [IntPtr]::Zero) }
+    if ($script:Process.MainWindowHandle -ne 0) { $titles += $script:Process.MainWindowTitle; [void][Native.Win]::PostMessage($script:Process.MainWindowHandle, 0x111, [IntPtr]1, [IntPtr]::Zero) }
     1..30 | ForEach-Object { Step }
 }
-"clicked $($pages.Count) times: $(($pages | Select-Object -Unique) -join ' | ')"
+"clicked $($titles.Count) times: $(($titles | Select-Object -Unique) -join ' | ')"
 if (Test-Running $script:Process) { throw 'the installer did not finish' }
 Start-Sleep 3
 Press $script:Ui.DoneButton; Wait-Page ResultPage
