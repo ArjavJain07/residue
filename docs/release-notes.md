@@ -1,7 +1,7 @@
 Residue is now a proper Windows program, rebuilt from the ground up in Rust.
 
 - **A new window.** Every entry on your PC is one small square, and the few that deserve attention are coloured. Open a result to see what it is, why it matters and what you can do. It has a light and a dark look.
-- **Much faster.** A check takes seconds instead of a minute or two.
+- **Much faster.** On the PC we measured, a check took about 15 seconds instead of 100.
 - **Easy to install.** Use the setup file, which needs no administrator rights, or the portable ZIP.
 - **Drag and drop.** Drop an installer on the window to watch what it changes.
 - **Search.** Find any name, even inside the long lists.
