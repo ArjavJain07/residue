@@ -497,6 +497,17 @@ try {
         Same $items[3].detail.where 'directory, files (menu)'; Same $items[0].detail.maker 'Contoso'; True ($items[0].detail.access -like 'full*')
         Same @(ConvertFrom-AppManifest 'F_abc' '' '' '' ($manifest.Replace('{0}', '<Framework>true</Framework>')) @{}).Count 0
     }
+    Test 'apps: a package that belongs to an ordinary program keeps its files elsewhere' {
+        foreach ($d in 'program', 'store\P_1_x64__abc') { [void][IO.Directory]::CreateDirectory("$temp\$d") }
+        [IO.File]::WriteAllText("$temp\store\P_1_x64__abc\AppxManifest.xml", 'x')
+        Same (Find-PackageFile "$temp\program" 'P_1_x64__abc' 'AppxManifest.xml' "$temp\store") "$temp\store\P_1_x64__abc\AppxManifest.xml"
+        [IO.File]::WriteAllText("$temp\program\AppxManifest.xml", 'x'); Same (Find-PackageFile "$temp\program" 'P_1_x64__abc' 'AppxManifest.xml' "$temp\store") "$temp\program\AppxManifest.xml"
+        Same (Find-PackageFile "$temp\program" 'Q' 'none' "$temp\store") ''
+    }
+    Test 'link: the processor type in a name does not matter' {
+        $r = New-Result (Snap @()) (Snap @((New-Entry program 'p' 'Notepad++ (ARM 64-bit)' @{ version = '8' }), (New-Entry app 'app\NotepadPlusPlus_x' 'Notepad++' @{ package = 'NotepadPlusPlus_x'; source = 'Microsoft Store' })))
+        True (@($r.findings | Where-Object area -eq 'app')[0].link) 'no link'
+    }
     Test 'apps: an older snapshot without them does not make everything look new' {
         $items = @(ConvertFrom-AppManifest 'Contoso.Tool_abc' '' 'Microsoft Store' '' ($manifest.Replace('{0}', '')) @{})
         $old = Snap @(); $old.areas = @($old.areas | Where-Object { $_ -ne 'app' })

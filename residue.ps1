@@ -498,9 +498,13 @@ function Read-Program {
 # Apps from the Store and other app packages. Start-up entries and menu items are declared in the package's own manifest.
 # The version is part of the folder name and changes often, so neither belongs in the details that are compared.
 $AppModel = 'HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel'
-function Get-PackageSigner([string]$dir) {
-    $file = Join-Path $dir 'AppxSignature.p7x'
-    if (-not [IO.File]::Exists($file)) { return }
+# A program can bring a small package for its Windows 11 menu items. Windows then keeps the package's own files in the
+# WindowsApps folder, while the registry names the program's folder.
+function Find-PackageFile([string]$dir, [string]$package, [string]$file, [string]$store = "$env:ProgramFiles\WindowsApps") {
+    foreach ($path in "$dir\$file", "$store\$package\$file") { if ([IO.File]::Exists($path)) { return $path } }
+}
+function Get-PackageSigner([string]$file) {
+    if (-not $file) { return }
     if (-not ('Security.Cryptography.Pkcs.SignedCms' -as [type])) { Add-Type -AssemblyName $(if ($PSVersionTable.PSVersion.Major -ge 6) { 'System.Security.Cryptography.Pkcs' } else { 'System.Security' }) }
     try {
         # Four bytes, "PKCX", come before the actual signature.
@@ -554,7 +558,7 @@ function Read-App([string]$model = $AppModel) {
         $title = Get-Value $sub.key 'DisplayName'
         # Some parts of Windows have only a number as their name, but a readable folder.
         if ($parts[0] -match '^[0-9A-Fa-f]{8}-' -and $title -match '^@|^$') { $title = (Split-Path $dir -Leaf) -replace '_[^_]*$', '' }
-        $newest[$family] = @{ version = $version; dir = $dir; title = $title }
+        $newest[$family] = @{ version = $version; dir = $dir; package = $sub.name; title = $title }
     }
     foreach ($family in $newest.Keys | Sort-Object) {
         $p = $newest[$family]; $states = @{}
@@ -563,13 +567,13 @@ function Read-App([string]$model = $AppModel) {
         $signer = ''
         if ($p.dir.StartsWith("$env:SystemRoot\", [StringComparison]::OrdinalIgnoreCase)) { $source = 'Windows itself' }
         else {
-            $c = Get-PackageSigner $p.dir
+            $c = Get-PackageSigner (Find-PackageFile $p.dir $p.package 'AppxSignature.p7x')
             if (-not $c) { $source = 'no signature found' }
             elseif ($c.GetNameInfo('SimpleName', $true) -match '^Microsoft Marketplace ') { $source = 'Microsoft Store' }
             else { $source = "signed by its maker, not from the Store"; $signer = $c.GetNameInfo('SimpleName', $false) }
         }
-        $file = Join-Path $p.dir 'AppxManifest.xml'
-        try { $xml = $(if ([IO.File]::Exists($file)) { [IO.File]::ReadAllText($file) } else { '<Package/>' }); ConvertFrom-AppManifest $family $p.title $source $signer $xml $states }
+        $file = Find-PackageFile $p.dir $p.package 'AppxManifest.xml'
+        try { $xml = $(if ($file) { [IO.File]::ReadAllText($file) } else { '<Package/>' }); ConvertFrom-AppManifest $family $p.title $source $signer $xml $states }
         catch { Add-Skipped app }
     }
 }
@@ -931,7 +935,7 @@ $CommonWords = @('the and for app apps new pro inc ltd llc gmbh corp corporation
     technology win windows microsoft msi exe com net www setup install installer uninstall update updater updates upgrade service
     services helper launcher desktop client tool tools free edition version release stable latest user users program programs files
     file data local roaming appdata common system bin run current machine control set default online offline full bit driver
-    drivers runtime package redistributable' -split '\s+')
+    drivers runtime package redistributable arm arm64' -split '\s+')
 
 function Get-Words([string]$text) {
     @(($text -creplace '([a-z])([A-Z])', '$1 $2').ToLower() -split '[^\p{L}]+' | Where-Object { $_.Length -ge 3 -and $CommonWords -notcontains $_ } | Select-Object -Unique)
