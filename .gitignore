@@ -2,3 +2,5 @@
 snapshots/
 *-before.json
 *-after.json
+/target/
+/app/gen/

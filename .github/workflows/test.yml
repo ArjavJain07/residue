@@ -1,22 +1,28 @@
 name: Test
 on:
   push:
-    branches: [main]
+    branches: [main, native-app]
   pull_request:
 permissions:
   contents: read
 jobs:
   test:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # Windows PowerShell 5.1 and PowerShell 7
-        shell: [powershell, pwsh]
+        os: [windows-latest, windows-11-arm]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # -Live really adds a startup entry, a task and a hosts line. Runners are thrown away afterwards.
-      - run: ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -File tests/run.ps1 -Live
-      - run: ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -STA -File tests/app.ps1 -Live
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+        if: matrix.os == 'windows-latest'
+      - run: cargo test --locked -p residue-core -p residue-cli
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        if: matrix.os == 'windows-latest'
+      # Really adds a startup entry, a task and a hosts line. Runners are thrown away afterwards.
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/live.ps1 -Residue target/debug/residue.exe
+      - run: cargo build --locked -p residue-app
+      - run: node app/tests/window.mjs target/debug/residue-app.exe

@@ -1,7 +1,8 @@
 # Installs a real program with Residue watching, then compares with an independent list of changes.
 # Only for throwaway machines: it really installs the program.
-param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$File, [string]$Options = '', [string]$OlderUrl = '')
+param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$File, [string]$Options = '', [string]$OlderUrl = '', [string]$Residue = "$PSScriptRoot\..\target\debug\residue.exe")
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
 $dir = Join-Path $env:RUNNER_TEMP 'dl'; [void](New-Item -ItemType Directory $dir -Force)
 $path = Join-Path $dir $File
 Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $path
@@ -28,11 +29,11 @@ function Get-Truth {
 $before = @(Get-Truth)
 $out = Join-Path $env:RUNNER_TEMP 'out'
 $clock = [Diagnostics.Stopwatch]::StartNew()
-& "$PSScriptRoot\..\residue.ps1" watch $path $Options -Json -Name t -Folder $out > $null
+& $Residue watch $path "--args=$Options" --json --no-prompt --name t --folder $out > $null
 "watch took $([int]$clock.Elapsed.TotalSeconds) seconds"
-& "$PSScriptRoot\..\residue.ps1" compare "$out\t-before.json" "$out\t-after.json" -NoOpen -Folder $out
+& $Residue compare "$out\t-before.json" "$out\t-after.json" --no-open --folder $out
 '=== LINKS'
-$r = & "$PSScriptRoot\..\residue.ps1" compare "$out\t-before.json" "$out\t-after.json" -Json | Out-String | ConvertFrom-Json
+$r = & $Residue compare "$out\t-before.json" "$out\t-after.json" --json | Out-String | ConvertFrom-Json
 $r.findings | ForEach-Object { "$($_.level) | $($_.area) $($_.change) | $($_.name) | link: $($_.link) | $(($_.fields | ForEach-Object { "$($_.field): $($_.before) -> $($_.after)" }) -join '; ')" }
 '=== INDEPENDENT LIST OF CHANGES'
 Compare-Object $before @(Get-Truth) | ForEach-Object { "$(if ($_.SideIndicator -eq '=>') { '+' } else { '-' }) $($_.InputObject)" }
@@ -53,9 +54,9 @@ foreach ($entry in $entries) {
     "$($entry.DisplayName): $(if (Test-Path -LiteralPath $entry.PSPath) { 'STILL INSTALLED' } else { 'uninstalled' })"
 }
 Start-Sleep 5
-& "$PSScriptRoot\..\residue.ps1" leftovers -Name t -Folder $out -NoOpen
+& $Residue leftovers --name t --folder $out --no-open
 '=== LEFTOVERS'
-$l = & "$PSScriptRoot\..\residue.ps1" leftovers -Name t -Folder $out -Json | Out-String | ConvertFrom-Json
+$l = & $Residue leftovers --name t --folder $out --json | Out-String | ConvertFrom-Json
 $l.findings | ForEach-Object { "$($_.level) | $($_.area) $($_.status) | $($_.name) | link: $($_.link) | $($_.note)" }
 '=== INDEPENDENT LIST OF WHAT IS LEFT'
 Compare-Object $before @(Get-Truth) | ForEach-Object { "$(if ($_.SideIndicator -eq '=>') { '+' } else { '-' }) $($_.InputObject)" }

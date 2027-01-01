@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Residue report</title>
+<style>
+:root{color-scheme:light dark;--page:#f6f6f2;--panel:#fff;--ink:#22241f;--quiet:#5f6459;--line:#d6d8cf;--high:#b3261e;--notice:#8a5a00;--info:#4d6470;--link:#1f5f8b}
+@media(prefers-color-scheme:dark){:root{--page:#1a1c18;--panel:#252822;--ink:#ebece5;--quiet:#a9ae9f;--line:#41453b;--high:#ff9a8f;--notice:#f0bd5c;--info:#a3bccb;--link:#8cc4ee}}
+*{box-sizing:border-box}body{margin:0 auto;max-width:56rem;padding:2rem 1.25rem 4rem;background:var(--page);color:var(--ink);font:1rem/1.55 "Segoe UI",system-ui,sans-serif}
+h1{font-size:2rem;margin:0 0 .25rem}h2{font-size:1.35rem;margin:2.25rem 0 .75rem;color:var(--c)}h2 small{font-weight:400}p{margin:0 0 .75rem;max-width:44rem}
+.high{--c:var(--high)}.notice{--c:var(--notice)}.info,.other,.new,.known{--c:var(--info)}.quiet,.kind,.by,.ref{color:var(--quiet);font-size:.9rem}
+details{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:.5rem}summary{cursor:pointer;padding:.7rem 1rem;overflow-wrap:anywhere}
+summary strong,summary .by{display:block}summary strong{font-size:1.08rem}details>div{padding:.75rem 1rem;border-top:1px solid var(--line)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--page);padding:.75rem;margin:0 0 .75rem;border-radius:4px;font:.875rem/1.5 Consolas,monospace}
+.clues{color:var(--high);font-weight:600;padding-left:1.2rem;margin:0 0 .75rem}.notes{padding:.75rem 1rem .75rem 2rem;border:1px solid var(--notice);border-radius:6px}a{color:var(--link)}.none{font-size:1.3rem;margin-top:2rem}
+</style></head><body>
+<h1>{{heading}}</h1>
+<p class="quiet">{{when}}</p>
+<p>{{intro}}</p>
+{{notes}}
+<p class="quiet">Residue {{version}}. This file stays on your PC. It can contain your user name and program names, so don't post it. Make a copy for sharing instead.</p>
+{{body}}
+</body></html>

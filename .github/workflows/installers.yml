@@ -10,7 +10,7 @@ jobs:
   install:
     name: ${{ matrix.file }}
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -26,13 +26,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p residue-cli -p residue-app
       - shell: powershell
         run: ./tests/installer.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -Options '${{ matrix.options }}' -OlderUrl '${{ matrix.older }}'
-  # The same through the window, clicking through each installer's pages, from a copy packaged like a release.
+  # The same through the window, clicking through each installer's pages.
   window:
     name: window ${{ matrix.file }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -46,10 +48,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p residue-cli -p residue-app
       - shell: powershell
-        run: |
-          ./tests/package.ps1 "$env:RUNNER_TEMP\release.zip"
-          Expand-Archive "$env:RUNNER_TEMP\release.zip" "$env:RUNNER_TEMP\my release"
-          $app = (Get-ChildItem "$env:RUNNER_TEMP\my release" -Directory)[0].FullName
-          powershell -NoProfile -ExecutionPolicy Bypass -STA -File tests/window.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -App $app
-          exit $LASTEXITCODE
+        run: ./tests/window.ps1 -Url '${{ matrix.url }}' -File '${{ matrix.file }}' -App target/debug/residue-app.exe -Residue target/debug/residue.exe
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install tauri-cli --version 2.13.1 --locked
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/package.ps1 -Out out
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/setup.ps1 -Setup (Get-ChildItem out\*-setup.exe).FullName
