@@ -91,7 +91,7 @@ For a deeper look at one moment in time, use Microsoft's [Autoruns](https://lear
 
 ## Privacy
 
-Snapshots and reports stay in `%LOCALAPPDATA%\Residue`. They can contain your user name and the programs you use, so don't post them. [Make a copy to share](#ask-for-help-with-a-result) instead. Residue has no account, no statistics and no automatic updates.
+Snapshots and reports stay in `%LOCALAPPDATA%\Residue Snapshots`, also after you uninstall Residue. Delete that folder if you no longer want them. They can contain your user name and the programs you use, so don't post them. [Make a copy to share](#ask-for-help-with-a-result) instead. Residue has no account, no statistics and no automatic updates.
 
 To check a signature whose authority your PC doesn't know yet, Windows itself may ask Microsoft's servers, as it does for any program you open.
 

@@ -30,7 +30,7 @@ const HELP: &str = "Residue shows what a program really changed on your PC. It o
 Options:
   --name NAME      which install, for before, after, leftovers and share
   --args TEXT      what to hand to the installer, for watch
-  --folder DIR     where snapshots are kept (usually %LOCALAPPDATA%\\Residue)
+  --folder DIR     where snapshots are kept (usually %LOCALAPPDATA%\\Residue Snapshots)
   --deep           fingerprint whole files, which is slower and more thorough
   --force          replace an existing \"before\" snapshot
   --json           print the result as JSON

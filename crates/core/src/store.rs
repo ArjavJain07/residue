@@ -47,7 +47,8 @@ impl Store {
     }
     /// The usual place, which belongs to the signed-in person and survives updates of Residue.
     pub fn usual() -> Self {
-        Store::new(env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(env::temp_dir).join("Residue"))
+        // Not "Residue": the setup puts the program there, and uninstalling must not touch what people saved.
+        Store::new(env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(env::temp_dir).join("Residue Snapshots"))
     }
     pub fn file(&self, name: &str) -> PathBuf {
         self.folder.join(name)
