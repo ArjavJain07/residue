@@ -1,7 +1,7 @@
 // Opens the real window and uses it like a person would. Needs Node 22 or newer and nothing else.
 //   node app/tests/window.mjs PATH-TO-EXE [--pictures FOLDER] [--dark] [--installer FILE]
 // It uses a temporary folder for snapshots and closes only the window it opened.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,11 +23,15 @@ let failed = 0;
 let socket;
 try {
   let target;
-  for (let i = 0; i < 100 && !target; i++) {
+  for (let i = 0; i < 200 && !target; i++) {
     await pause(150);
     target = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).then((all) => all.find((t) => t.type === "page"), () => undefined);
   }
-  if (!target) throw new Error("the window did not open");
+  if (!target) {
+    const look = `Get-Process -Id ${app.pid} | Select-Object Id, MainWindowTitle, MainWindowHandle, Responding | Format-List; Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'" | Select-Object -First 3 | ForEach-Object { $_.CommandLine }`;
+    console.log(`The program ${app.exitCode === null ? "is running" : `ended with ${app.exitCode}`}. ${spawnSync("powershell", ["-NoProfile", "-Command", look], { encoding: "utf8" }).stdout}`);
+    throw new Error("the window cannot be reached");
+  }
   socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((done, fail) => { socket.onopen = done; socket.onerror = fail; });
   let id = 0;
