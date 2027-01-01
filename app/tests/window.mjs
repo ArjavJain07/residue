@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 const [exe, ...rest] = process.argv.slice(2);
 const option = (name) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : "");
@@ -16,6 +16,12 @@ if (pictures) mkdirSync(pictures, { recursive: true });
 const port = 9300 + (process.pid % 500);
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
+// WebView2 ignores the variables below in a program with administrator rights, as on GitHub's machines. There, a policy does the same.
+if (process.env.GITHUB_ACTIONS) {
+  for (const hive of ["HKLM", "HKCU"]) {
+    spawnSync("reg", ["add", `${hive}\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments`, "/v", basename(exe), "/d", `--remote-debugging-port=${port}`, "/f"]);
+  }
+}
 const app = spawn(resolve(exe), ["--elevated"], {
   env: { ...process.env, RESIDUE_FOLDER: folder, WEBVIEW2_USER_DATA_FOLDER: profile, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` },
 });
@@ -28,7 +34,7 @@ try {
     target = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).then((all) => all.find((t) => t.type === "page"), () => undefined);
   }
   if (!target) {
-    const look = `Get-Process -Id ${app.pid} | Select-Object Id, MainWindowTitle, MainWindowHandle, Responding | Format-List; Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'" | Select-Object -First 3 | ForEach-Object { $_.CommandLine }`;
+    const look = `Get-Process -Id ${app.pid} | Select-Object Id, MainWindowTitle, MainWindowHandle, Responding | Format-List; Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -match 'residue' } | Select-Object -First 2 | ForEach-Object { $_.CommandLine }`;
     console.log(`The program ${app.exitCode === null ? "is running" : `ended with ${app.exitCode}`}. ${spawnSync("powershell", ["-NoProfile", "-Command", look], { encoding: "utf8" }).stdout}`);
     throw new Error("the window cannot be reached");
   }
