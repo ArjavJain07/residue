@@ -175,6 +175,7 @@ function open(view) {
   $("result-intro").textContent = view.intro;
   $("leftovers").hidden = view.mode !== "changes" || !current;
   $("find").value = "";
+  document.querySelector(".find").hidden = !view.rows.length;
 
   const marks = view.groups.flatMap((g) => (["other", "known"].includes(g.key) && view.mode === "check" ? [] : g.findings.map((i) => ({ level: look(view.rows[i], g.key) || "cell", row: i, title: view.rows[i].name }))));
   fields.result.set(view.total, marks);
@@ -187,7 +188,8 @@ function open(view) {
     return b;
   }));
   $("notes").hidden = !view.warnings.length;
-  $("notes").open = false;
+  // After an uninstall they can say that the program is still there, which matters most.
+  $("notes").open = view.mode === "leftovers";
   $("notes").firstElementChild.textContent = count(view.warnings.length, "note about this result", "notes about this result");
   $("notes").lastElementChild.replaceChildren(...view.warnings.map((w) => el("li", { textContent: w })));
 

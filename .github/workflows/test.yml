@@ -22,7 +22,7 @@ jobs:
       - run: cargo test --locked -p residue-core -p residue-cli
       - run: cargo clippy --locked --all-targets -- -D warnings
         if: matrix.os == 'windows-latest'
+      - run: cargo build --locked -p residue-cli -p residue-app
       # Really adds a startup entry, a task and a hosts line. Runners are thrown away afterwards.
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/live.ps1 -Residue target/debug/residue.exe
-      - run: cargo build --locked -p residue-app
       - run: node app/tests/window.mjs target/debug/residue-app.exe

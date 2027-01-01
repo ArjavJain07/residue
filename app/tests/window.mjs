@@ -166,6 +166,15 @@ try {
     });
   }
   }
+  await test("everything fits in the smallest window", async () => {
+    await send("Emulation.setDeviceMetricsOverride", { width: 860, height: 580, deviceScaleFactor: 1, mobile: false });
+    await pause(300);
+    same(await fits(), "", "cut off text:");
+    same(await js(`document.documentElement.scrollWidth > innerWidth`), false, "sideways scrolling:");
+    if (await js(on("home"))) same(await js(`document.querySelector("figcaption").getBoundingClientRect().bottom <= document.querySelector(".lower").getBoundingClientRect().top`), true, "the caption above the next part:");
+    await picture(rest.includes("--example") ? "small-result" : "small-home");
+    await send("Emulation.clearDeviceMetricsOverride");
+  });
   await test("nothing went wrong in the background", async () => same(problems.join(" | "), ""));
 } catch (e) {
   failed++;
